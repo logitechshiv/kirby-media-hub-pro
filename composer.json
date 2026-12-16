@@ -1,8 +1,8 @@
 {
   "name": "kirbycode/media-hub-pro",
-  "description": "Centralized media library for Kirby CMS 5 — folders, tags, smart filters, bulk operations, duplicate detection, and a custom picker field.",
+  "description": "Media library for the Kirby Panel: folders, list and tile views, alt text checks with AI suggestions, document and video previews, merging duplicates, and a picker field. Kirby 5 and 6.",
   "type": "kirby-plugin",
-  "version": "1.8.0",
+  "version": "2.0.0",
   "license": "proprietary",
   "authors": [
     {
@@ -15,9 +15,11 @@
     "kirby-plugin",
     "media",
     "media-library",
-    "cms",
+    "alt-text",
+    "duplicates",
     "asset-management",
-    "kirby5"
+    "kirby5",
+    "kirby6"
   ],
   "homepage": "https://github.com/logitechshiv/kirby-media-hub-pro",
   "support": {
@@ -25,7 +27,8 @@
     "source": "https://github.com/logitechshiv/kirby-media-hub-pro"
   },
   "require": {
-    "getkirby/cms": "^5.0",
+    "php": ">=8.2",
+    "getkirby/cms": "^5.0 || ^6.0",
     "getkirby/composer-installer": "^1.1"
   },
   "autoload": {

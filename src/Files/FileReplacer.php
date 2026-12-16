@@ -6,6 +6,7 @@ use Kirby\Cms\App;
 use Kirby\Cms\File;
 use Kirby\Exception\InvalidArgumentException;
 use Kirby\Filesystem\F;
+use Kirbycode\MediaHub\Api\Helpers;
 use Kirbycode\MediaHub\Licensing\LicenseManager;
 use Kirbycode\MediaHub\Optimization\MediaOptimizer;
 
@@ -32,10 +33,8 @@ class FileReplacer
 
         // An image stays an image (a block expecting one would break otherwise)
         if (F::type($uploadName) !== $fileType) {
-            $kind    = $fileType ?? 'matching';
-            $article = in_array($kind[0], ['a', 'e', 'i', 'o', 'u'], true) ? 'an' : 'a';
             throw new InvalidArgumentException(
-                message: 'Please choose ' . $article . ' ' . $kind . ' file to replace "' . $file->filename() . '"'
+                message: Helpers::t('msg.file.type', ['name' => $file->filename()])
             );
         }
 
@@ -86,13 +85,23 @@ class FileReplacer
     }
 
     /**
-     * Encode JPG/PNG uploads to WebP when the file is already WebP (keeps its
-     * name) or when Pro upload optimization would convert it anyway.
+     * Encode JPG/PNG uploads to WebP when the target file is a format that
+     * would have been auto-converted to WebP on initial upload (JPG, PNG, WebP).
+     * AVIF, GIF, SVG etc. are left as-is to avoid rename conflicts.
      */
     private static function wantsWebp(File $file): bool
     {
-        if (strtolower($file->extension()) === 'webp') {
+        $ext = strtolower($file->extension());
+
+        // Always keep WebP files as WebP
+        if ($ext === 'webp') {
             return true;
+        }
+
+        // Only convert JPG/PNG targets — these match what MediaOptimizer auto-converts on upload.
+        // Renaming an AVIF → WebP could conflict with an existing .webp of the same name.
+        if (!in_array($ext, ['jpg', 'jpeg', 'png'], true)) {
+            return false;
         }
 
         $opt = App::instance()->option('kirbycode.media-hub.optimization', []);

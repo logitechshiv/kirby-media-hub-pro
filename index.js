@@ -26,7 +26,7 @@ async function mediaHubUploadFile(apiBase, pageApiPath, file) {
   // Kirby's upload handler reports rule/permission failures as HTTP 200
   // with status: 'error', so both have to be checked
   if (!res.ok || json.status === 'error') {
-    throw new Error(json.message || res.statusText || 'Upload error');
+    throw new Error(json.message || res.statusText || '');
   }
   return json.data || null;
 }
@@ -40,9 +40,372 @@ function mediaHubReplaceFile(apiBase, fileId, file) {
   return mediaHubUploadFile(apiBase, 'media-hub/files/' + encoded + '/replace', file);
 }
 
+/** Last request per file, see mediaHubUpdateFile() */
+const mediaHubUpdates = {};
+
+/**
+ * Stores some fields of a file. One request at a time per file: Kirby rewrites
+ * the whole content file, so parallel ones would undo each other. Addressed by
+ * UUID, which stays the same if the file is renamed or moved meanwhile.
+ */
+function mediaHubUpdateFile(api, uuid, data, language = null) {
+  const options = language ? { headers: { 'x-language': language } } : {};
+  const url     = 'media-hub/files/' + encodeURIComponent('file://' + uuid).replace(/%2F/g, '+') + '/update';
+  const request = (mediaHubUpdates[uuid] || Promise.resolve()).catch(() => {}).then(async () => {
+    const res = await api.patch(url, data, options, true);
+    if (res && res.status === 'error') throw new Error(res.message || '');
+  });
+  mediaHubUpdates[uuid] = request;
+  return request;
+}
+
+/**
+ * Stores the changes in a metadata form before it goes away. Resolves to false
+ * if that failed and the editor wants to stay.
+ * @param form k-media-hub-meta-form or k-media-hub-file-detail, if there is one
+ */
+function mediaHubLeave(vm, form) {
+  if (!form) return Promise.resolve(true);
+  // Only one question, however often the editor tries to leave
+  if (!vm.leaving) {
+    vm.leaving = (async () => {
+      try {
+        if (await form.flush()) return true;
+        if (!confirm(vm.mt('meta.discard'))) return false;
+        form.discard();
+        return true;
+      } finally {
+        vm.leaving = null;
+      }
+    })();
+  }
+  return vm.leaving;
+}
+
 /** Native file-picker accept value for a Kirby file type. */
 function mediaHubAcceptFor(type) {
   return { image: 'image/*', video: 'video/*', audio: 'audio/*' }[type] || '';
+}
+
+/** Files loaded at first and with every "load more". */
+const MEDIA_HUB_PAGE_SIZE        = 40;
+const MEDIA_HUB_PICKER_PAGE_SIZE = 30;
+
+/** Seconds as 0:23 or 1:02:03, '' if unknown */
+function mediaHubDuration(seconds) {
+  if (!seconds || !isFinite(seconds)) return '';
+  const total = Math.max(1, Math.round(seconds));
+  const pad   = n => String(n).padStart(2, '0');
+  const h = Math.floor(total / 3600);
+  const m = Math.floor(total / 60) % 60;
+  return (h ? h + ':' + pad(m) : m) + ':' + pad(total % 60);
+}
+
+/** Documents the browser can draw the first page of, or that contain a picture of it */
+const MEDIA_HUB_PREVIEWS = /\.(pdf|docx|pptx|xlsx|odt|ods|odp)$/i;
+
+/** Width of the pictures. Wide enough for the detail panel on sharp screens. */
+const MEDIA_HUB_PREVIEW_WIDTH = 720;
+
+/** Where the libraries in assets/preview are, the loaded ones, and the finished pictures by URL */
+let mediaHubPreviewUrls = null;
+const mediaHubLibraries = {};
+const mediaHubPreviews  = {};
+let mediaHubPreviewQueue = Promise.resolve();
+
+/** Loads something once, but tries again after a failure */
+function mediaHubOnce(store, key, load) {
+  if (!store[key]) {
+    store[key] = load();
+    store[key].catch(() => delete store[key]);
+  }
+  return store[key];
+}
+
+async function mediaHubPreviewUrl(name) {
+  if (!mediaHubPreviewUrls) mediaHubPreviewUrls = await window.panel.api.get('media-hub/previews');
+  return mediaHubPreviewUrls[name];
+}
+
+function mediaHubScript(name) {
+  return mediaHubOnce(mediaHubLibraries, name, async () => {
+    const src = await mediaHubPreviewUrl(name);
+    await new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src     = src;
+      script.onload  = resolve;
+      script.onerror = reject;
+      document.head.append(script);
+    });
+  });
+}
+
+/**
+ * Picture of a document's first page, as the URL of an image. Rejects if there
+ * is none, e.g. for a PDF with a password. One document at a time, so a folder
+ * full of them doesn't slow the Panel down.
+ */
+function mediaHubPreview(url, filename) {
+  return mediaHubOnce(mediaHubPreviews, url, () => {
+    const type = filename.split('.').pop().toLowerCase();
+    const draw = type === 'pdf' ? mediaHubPdfPreview : mediaHubOfficePreview;
+    const result = mediaHubPreviewQueue.then(() => draw(url, type));
+    mediaHubPreviewQueue = result.catch(() => {});
+    return result;
+  });
+}
+
+async function mediaHubPdfPreview(url) {
+  const { pdfjs, worker } = await mediaHubOnce(mediaHubLibraries, 'pdf', async () => {
+    const pdfjs = await import(await mediaHubPreviewUrl('pdf'));
+    pdfjs.GlobalWorkerOptions.workerSrc = await mediaHubPreviewUrl('pdfWorker');
+    return { pdfjs, worker: new pdfjs.PDFWorker() };
+  });
+  // Of a large file, only the parts needed for the first page are loaded
+  const task = pdfjs.getDocument({ url, worker, isEvalSupported: false, enableXfa: false, disableAutoFetch: true, disableStream: true });
+  try {
+    const page     = await (await task.promise).getPage(1);
+    const viewport = page.getViewport({ scale: MEDIA_HUB_PREVIEW_WIDTH / page.getViewport({ scale: 1 }).width });
+    const canvas   = document.createElement('canvas');
+    canvas.width  = Math.round(viewport.width);
+    canvas.height = Math.min(Math.round(viewport.height), MEDIA_HUB_PREVIEW_WIDTH * 3);
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+    return canvas.toDataURL('image/jpeg', 0.85);
+  } finally {
+    task.destroy();
+  }
+}
+
+async function mediaHubOfficePreview(url, type) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(response.statusText);
+  const data = await response.arrayBuffer();
+  await mediaHubScript('zip');
+
+  // Some programs store a picture of the first page in the file
+  if (type !== 'docx') {
+    const zip     = await window.JSZip.loadAsync(data);
+    const picture = zip.file(/^(docProps\/thumbnail\.(jpe?g|png)|Thumbnails\/thumbnail\.png)$/i)[0];
+    if (!picture) throw new Error('No preview');
+    return 'data:image/' + (/png$/i.test(picture.name) ? 'png' : 'jpeg') + ';base64,' + await picture.async('base64');
+  }
+
+  await mediaHubScript('docx');
+  const box = document.createElement('div');
+  await window.docx.renderAsync(data, box, box, {
+    inWrapper:       false,
+    useBase64URL:    true,
+    renderAltChunks: false,
+    renderComments:  false,
+  });
+  const page = box.querySelector('section');
+  if (!page) throw new Error('No preview');
+  const px     = (value, fallback) => /pt$/.test(value) ? Math.round(parseFloat(value) * 96 / 72) : fallback;
+  const width  = px(page.style.width, 794);
+  const height = px(page.style.minHeight || page.style.height, 1123);
+  page.style.boxSizing = 'border-box';
+  page.style.height    = height + 'px';
+  page.style.overflow  = 'hidden';
+  page.style.background = '#fff';
+
+  // As an SVG in an <img>, nothing in the document can run or load anything
+  const root = document.createElement('div');
+  root.append(...box.querySelectorAll('style'), page);
+  const html = new XMLSerializer().serializeToString(root).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '');
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><foreignObject width="100%" height="100%">${html}</foreignObject></svg>`
+  );
+}
+
+/** Icon of a file type, as markup. */
+function mediaHubIcon(type) {
+  const m = {
+    image: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
+    document: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
+    video: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`,
+    audio: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+  };
+  return m[type] || m.document;
+}
+
+/** What a file is called in the Panel: its title, else the filename made readable. */
+function mediaHubTitle(file) {
+  return (file.title || '').trim() || file.readableName || file.filename || '';
+}
+
+/** A choice the browser remembers. Anything unexpected counts as no choice. */
+function mediaHubRemembered(key, isValid, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem('kirbycode.media-hub.' + key));
+    return isValid(value) ? value : fallback;
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function mediaHubRemember(key, value) {
+  try {
+    localStorage.setItem('kirbycode.media-hub.' + key, JSON.stringify(value));
+  } catch (e) {
+    // private mode or storage full — it just isn't remembered
+  }
+}
+
+/** What the file list can be sorted by, and the direction that is useful first. */
+const MEDIA_HUB_SORT = {
+  date: 'desc', name: 'asc', type: 'asc', size: 'desc', dimensions: 'desc', alt: 'asc', usage: 'asc',
+};
+
+/** Whether files (and not a folder of the sidebar or a text) are dragged over the page */
+function mediaHubHasFiles(event) {
+  return Array.from(event.dataTransfer?.types || []).includes('Files');
+}
+
+/** Downloads files one after the other; with several, the browser may ask once. */
+async function mediaHubDownload(files) {
+  for (const [i, file] of files.entries()) {
+    // Browsers drop downloads that start at the same moment
+    if (i) await new Promise(resolve => setTimeout(resolve, 300));
+    const link = document.createElement('a');
+    link.href     = file.url;
+    link.download = file.filename;
+    link.target   = '_blank'; // files on another server open instead, but not over the Panel
+    link.rel      = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }
+}
+
+/** Copies a text. navigator.clipboard only exists on https and localhost. */
+async function mediaHubCopy(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text);
+  }
+  const input = document.createElement('textarea');
+  input.value = text;
+  input.style.cssText = 'position:fixed;opacity:0';
+  document.body.appendChild(input);
+  input.select();
+  const copied = document.execCommand('copy');
+  input.remove();
+  if (!copied) throw new Error('');
+}
+
+/**
+ * Texts and notifications, used by every component.
+ *
+ * The Media Hub views get `labels` from the server, in the language selected in
+ * the Panel's language dropdown, and pass them on to the components inside.
+ * The picker field follows the dropdown too, but loads its labels itself.
+ */
+const mediaHubTexts = {
+  props: {
+    labels: { type: Object, default: null },
+  },
+
+  inject: {
+    mediaHubLabels: { default: null },
+  },
+
+  provide() {
+    // A function, so the components inside react to a language switch
+    return { mediaHubLabels: () => this.currentLabels() };
+  },
+
+  methods: {
+    currentLabels() {
+      return this.labels || (this.mediaHubLabels ? this.mediaHubLabels() : null);
+    },
+
+    // Text for a key of translations/*.php, without its prefix. Only the
+    // placeholders given in `data` are replaced.
+    mt(key, data = {}) {
+      const id     = 'kirbycode.media-hub.' + key;
+      const labels = this.currentLabels();
+      const panel  = this.$panel.translation && this.$panel.translation.data;
+      const text   = (labels && labels[key]) || (panel && panel[id]) || this.$t(id) || key;
+      return text.replace(/\{(\w+)\}/g, (all, name) => (name in data ? String(data[name]) : all));
+    },
+
+    // Singular or plural: '<key>.one' or '<key>.other'
+    mtn(key, count) {
+      return this.mt(key + (count === 1 ? '.one' : '.other'), { count });
+    },
+
+    formatDate(date) {
+      const value = new Date(date);
+      return date && !isNaN(value) ? value.toLocaleDateString(this.mt('locale'), { day: '2-digit', month: '2-digit', year: 'numeric' }) : '';
+    },
+
+    done(text) {
+      this.$panel.notification.success(text);
+    },
+
+    // "What failed: why", where the reason is an error or a message of the server
+    fail(key, error = null) {
+      const reason = error && (error.message || (typeof error === 'string' ? error : ''));
+      this.$panel.notification.error(this.mt(key) + (reason ? ': ' + reason : ''));
+    },
+  },
+};
+
+/** Texts of the picker field per language, shared by all fields: { code: labels } */
+const mediaHubFieldLabels = {};
+const mediaHubFieldLabelRequests = {};
+
+/** Loads the texts for a language of the dropdown, once for all fields. */
+function mediaHubLoadFieldLabels(api, code) {
+  if (!mediaHubFieldLabelRequests[code]) {
+    const options = code ? { headers: { 'x-language': code } } : {};
+    mediaHubFieldLabelRequests[code] = api.get('media-hub/labels', {}, options, true)
+      .then(res => (mediaHubFieldLabels[code] = res.labels))
+      .catch(e => {
+        delete mediaHubFieldLabelRequests[code]; // the next field tries again
+        throw e;
+      });
+  }
+  return mediaHubFieldLabelRequests[code];
+}
+
+/** "a, b, c …" — at most five names, then how many more there are. */
+function mediaHubNameList(mt, names, total = names.length) {
+  const shown = names.slice(0, 5);
+  const list  = shown.join(', ');
+  if (total <= shown.length) return list;
+  return list + ' ' + mt('delete.more', { count: total - shown.length });
+}
+
+/**
+ * Asks before deleting several files or a folder and says which of the files
+ * are in use. Resolves to true only if the user confirmed; if the check fails,
+ * nothing may be deleted.
+ *
+ * @param target { ids: [file ids] } or { folder: 'path' }
+ */
+async function mediaHubConfirmDelete(vm, target, question) {
+  const body = target.ids
+    ? { ids: target.ids.map(id => encodeURIComponent(id).replace(/%2F/g, '+')) }
+    : target;
+  let check;
+  try {
+    check = await vm.$panel.api.post('media-hub/delete-check', body);
+    if (!check || !Array.isArray(check.used)) throw new Error('Unexpected response');
+  } catch (e) {
+    vm.$panel.notification.error(vm.mt('delete.checkfailed'));
+    return false;
+  }
+
+  const parts = [question];
+  if (check.used.length) {
+    parts.push(vm.mt('delete.used.many', {
+      count: check.used.length,
+      total: check.total,
+      names: mediaHubNameList(vm.mt, check.used),
+    }));
+  }
+  parts.push(vm.mt('delete.final'));
+  return confirm(parts.join('\n\n'));
 }
 
 window.panel.plugin('kirbycode/media-hub', {
@@ -51,6 +414,7 @@ window.panel.plugin('kirbycode/media-hub', {
 
     // ── Main view: sidebar + file grid + detail panel ─────────────────────
     'k-media-hub-view': {
+      mixins: [mediaHubTexts],
       props: {
         folders:       { type: Array,   default: () => [] },
         currentFolder: { type: String,  default: null },
@@ -60,6 +424,7 @@ window.panel.plugin('kirbycode/media-hub', {
         isAdmin:         { type: Boolean, default: false },
         canDelete:       { type: Boolean, default: false },
         canRenameFolders: { type: Boolean, default: false },
+        canMoveFolders:   { type: Boolean, default: false },
         updateAvailable: { type: Boolean, default: false },
         latestVersion:   { type: String,  default: '' },
       },
@@ -69,36 +434,43 @@ window.panel.plugin('kirbycode/media-hub', {
           localFolders:     [...(this.folders || [])],
           activeFolderPath: this.currentFolder || null,
           expandedFolders:  [],
+          deleteBusy:       false, // usage check before a bulk or folder delete
+          bulkBusy:         false,
           files:            [],
           loading:          false,
           uploading:        false,
           uploadCurrent:    0,
           uploadTotal:      0,
-          pagination:       { total: 0, page: 1, limit: 40 },
+          pagination:       { total: 0 },
+          loadingMore:      false,
+          moreRequest:      0,
           searchQuery:      '',
           activeType:       '',
-          activeTag:        '',
-          availableTags:    [],
-          uploaders:        [],
-          smartFilter:      { dateFrom: '', dateTo: '', uploadedBy: '', minSize: '', maxSize: '' },
-          smartFilterOpen:  false,
-          smartFilterTimer: null,
-          showSearch:       false,
+          activeCheck:      '',     // '' | 'unused' | 'missing-alt' | 'duplicates'
+          checks:           { total: null, unused: null, missingAlt: null, duplicates: null, hasAudio: false },
+          viewMode:         mediaHubRemembered('view', v => v === 'grid' || v === 'list', 'grid'),
+          sort:             mediaHubRemembered('sort', v => v && v.by in MEDIA_HUB_SORT && ['asc', 'desc'].includes(v.dir), { by: 'date', dir: 'desc' }),
+          filesRequest:     0,
           showNewFolder:    false,
           newFolderName:    '',
           renamingFolder:   null,   // path of the folder whose name is being edited
           renameFolderName: '',
           renamingBusy:     false,
+          movingFolder:     null,
+          moveFolderTarget: '',
+          draggingFolder:     null,
+          dragOverFolder:     null,
+          dragReorderTarget:  null,
           activeFile:       null,
+          leaving:          null,   // see mediaHubLeave()
+          stepping:         false,
           searchTimer:      null,
           statsRefreshKey:  0,
-          showDuplicates:   false,
-          selectedFiles:    [],
-          selectionMode:    false,
+          selectedFiles:    [],     // UUIDs: ids change when a file is renamed or moved
+          dragDepth:        0,      // > 0 while files are dragged over the list
           bulkAction:       '',
           bulkMove:         { targetFolder: '' },
-          bulkRename:       { pattern: 'file-{n}', startAt: 1 },
-          bulkTag:          { tagInput: '', action: 'add' },
+          bulkRename:       { pattern: this.mt('bulk.rename.default'), startAt: 1 },
         };
       },
 
@@ -109,11 +481,82 @@ window.panel.plugin('kirbycode/media-hub', {
         }
         this.loadFiles();
         this.loadFolders();
-        this.loadTags();
-        this.loadUploaders();
+        this.loadChecks();
+      },
+
+      mounted() {
+        document.addEventListener('keydown', this.onKeydown);
+      },
+
+      beforeUnmount() {
+        document.removeEventListener('keydown', this.onKeydown);
+      },
+
+      watch: {
+        // Every upload, delete, replace … bumps this key
+        statsRefreshKey() {
+          this.loadChecks();
+        },
+
+        // An unchanged suggestion follows the language
+        defaultPattern(now, before) {
+          if (this.bulkRename.pattern === before) this.bulkRename.pattern = now;
+        },
+
+        // Titles, alt texts and folder names are stored per language
+        async currentLanguage() {
+          this.syncFolderUrl(this.activeFolderPath); // the Panel reload resets the address
+          this.loadChecks();
+          this.loadFolders();
+          const id = this.activeFile && this.activeFile.id;
+          await this.loadFiles({ keep: true });
+          // Only if no other file was opened meanwhile
+          if (id && this.activeFile && this.activeFile.id === id) {
+            this.activeFile = this.files.find(f => f.id === id) || null;
+            this.loadFileInfo();
+          }
+        },
       },
 
       computed: {
+        languages() {
+          return this.$panel.languages || [];
+        },
+
+        currentLanguage() {
+          return this.$panel.language ? this.$panel.language.code : null;
+        },
+
+        defaultPattern() {
+          return this.mt('bulk.rename.default');
+        },
+
+        // Position of the open file in the list, -1 if it isn't in there (any more)
+        activeIndex() {
+          return this.activeFile ? this.files.findIndex(f => f.uuid === this.activeFile.uuid) : -1;
+        },
+
+        hasNext() {
+          return this.activeIndex > -1 && (this.activeIndex < this.files.length - 1 || this.files.length < this.pagination.total);
+        },
+
+        // Files that got their alt text stay in the "without alt text" list until
+        // the detail panel is closed, but the server doesn't count them any more
+        finishedCount() {
+          return this.activeCheck === 'missing-alt' ? this.files.filter(f => !f.altMissing).length : 0;
+        },
+
+        // The duplicates check has its own view instead of the file grid
+        showDuplicates() {
+          return this.activeCheck === 'duplicates';
+        },
+
+        emptyText() {
+          if (this.activeCheck === 'unused')      return this.mt('unused.empty');
+          if (this.activeCheck === 'missing-alt') return this.mt('missingalt.empty');
+          return this.searchQuery || this.activeType ? this.mt('files.none') : this.mt('files.empty');
+        },
+
         panelUrl() {
           const path = window.location.pathname;
           const idx  = path.indexOf('/media-hub');
@@ -127,10 +570,6 @@ window.panel.plugin('kirbycode/media-hub', {
             return this.uploadApiBase + '+' + encoded + '/files';
           }
           return this.uploadApiBase + '/files';
-        },
-
-        allTagNames() {
-          return this.availableTags.map(t => t.tag);
         },
 
         breadcrumbs() {
@@ -153,6 +592,51 @@ window.panel.plugin('kirbycode/media-hub', {
           });
         },
 
+        fileCountText() {
+          return this.mtn('files.count', this.pagination.total);
+        },
+
+        checkTitle() {
+          return { unused: this.mt('unused'), 'missing-alt': this.mt('missingalt') }[this.activeCheck] || '';
+        },
+
+        uploadTargetTitle() {
+          const crumbs = this.breadcrumbs;
+          return crumbs.length ? crumbs[crumbs.length - 1].title : 'Media Hub';
+        },
+
+        sortValue() {
+          return this.sort.by + '-' + this.sort.dir;
+        },
+
+        sortOptions() {
+          const options = [
+            { value: 'date-desc', label: this.mt('sort.newest') },
+            { value: 'date-asc',  label: this.mt('sort.oldest') },
+            { value: 'name-asc',  label: this.mt('sort.nameasc') },
+            { value: 'name-desc', label: this.mt('sort.namedesc') },
+            { value: 'size-desc', label: this.mt('sort.largest') },
+          ];
+          // Sorted by another column of the list
+          if (!options.some(o => o.value === this.sortValue)) {
+            const column = {
+              type:       this.mt('file.type'),
+              size:       this.mt('file.size'),
+              dimensions: this.mt('file.dimensions'),
+              alt:        this.mt('meta.alt'),
+              usage:      this.mt('list.usage'),
+            }[this.sort.by];
+            options.push({ value: this.sortValue, label: column + (this.sort.dir === 'asc' ? ' ↑' : ' ↓') });
+          }
+          return options;
+        },
+
+        // The selected files, in the order they were selected. Only those in the
+        // list: nothing happens to files the editor can't see.
+        selection() {
+          return this.selectedFiles.map(uuid => this.files.find(f => f.uuid === uuid)).filter(Boolean);
+        },
+
         parentForNewFolder() {
           if (this.activeFolderPath && !this.activeFolderPath.includes('/')) {
             const f = this.localFolders.find(f => f.path === this.activeFolderPath);
@@ -161,16 +645,12 @@ window.panel.plugin('kirbycode/media-hub', {
           return '';
         },
 
-        activeSmartFilterCount() {
-          return Object.values(this.smartFilter).filter(v => v !== '' && v !== 0).length;
-        },
-
         isAllSelected() {
-          return this.files.length > 0 && this.selectedFiles.length === this.files.length;
+          return this.files.length > 0 && this.selection.length === this.files.length;
         },
 
         allFolderPaths() {
-          const paths = [{ path: '', label: 'Root (Media Hub)' }];
+          const paths = [{ path: '', label: this.mt('folder.root') }];
           for (const f of this.localFolders) {
             paths.push({ path: f.path, label: f.title });
             for (const c of (f.children || [])) {
@@ -182,28 +662,73 @@ window.panel.plugin('kirbycode/media-hub', {
       },
 
       methods: {
-        async loadFiles(page = 1) {
-          this.loading = true;
-          try {
-            const params = new URLSearchParams({ page });
-            if (this.activeFolderPath)             params.set('folder',     this.activeFolderPath);
-            if (this.searchQuery)                  params.set('q',          this.searchQuery);
-            if (this.activeType)                   params.set('type',       this.activeType);
-            if (this.activeTag)                    params.set('tag',        this.activeTag);
-            if (this.smartFilter.dateFrom)         params.set('dateFrom',   this.smartFilter.dateFrom);
-            if (this.smartFilter.dateTo)           params.set('dateTo',     this.smartFilter.dateTo);
-            if (this.smartFilter.uploadedBy)       params.set('uploadedBy', this.smartFilter.uploadedBy);
-            if (this.smartFilter.minSize)          params.set('minSize',    this.smartFilter.minSize);
-            if (this.smartFilter.maxSize)          params.set('maxSize',    this.smartFilter.maxSize);
+        fileParams(offset, limit) {
+          const params = new URLSearchParams({ offset, limit });
+          if (this.activeCheck)      params.set('check',  this.activeCheck);
+          if (this.activeFolderPath) params.set('folder', this.activeFolderPath);
+          if (this.searchQuery)      params.set('q',      this.searchQuery);
+          if (this.activeType)       params.set('type',   this.activeType);
+          params.set('sort', this.sort.by);
+          params.set('dir',  this.sort.dir);
+          if (this.viewMode === 'list') params.set('details', 1);
+          return params.toString();
+        },
 
-            const res        = await this.$panel.api.get('media-hub/files?' + params.toString());
-            this.files       = res.data       || [];
-            this.pagination  = res.pagination || { total: 0, page: 1, limit: 40 };
+        /**
+         * Loads the list from the top.
+         * @param keep  the same list again after a change: as many files as are
+         *              loaded now, and without a spinner, so the editor keeps
+         *              their place
+         * @param extra with `keep`: this many files more
+         */
+        async loadFiles({ keep = false, extra = 0 } = {}) {
+          // Only the latest request may fill the grid — a slow earlier answer
+          // must not replace the files of a filter chosen afterwards
+          const request = ++this.filesRequest;
+          this.cancelLoadMore();
+          if (this.showDuplicates) return; // loads its own files
+          if (!keep) this.loading = true;
+          try {
+            const limit = keep ? Math.max(MEDIA_HUB_PAGE_SIZE, this.files.length + extra) : MEDIA_HUB_PAGE_SIZE;
+            const res   = await this.$panel.api.get('media-hub/files?' + this.fileParams(0, limit));
+            if (request !== this.filesRequest) return;
+            this.files      = res.data       || [];
+            this.pagination = res.pagination || { total: this.files.length };
+            this.selectedFiles = this.selection.map(f => f.uuid);
           } catch (e) {
-            this.$panel.notification.error('Could not load files: ' + (e.message || e));
+            if (request === this.filesRequest) this.fail('error.files', e);
           } finally {
-            this.loading = false;
+            if (request === this.filesRequest) this.loading = false;
           }
+        },
+
+        async loadMore() {
+          if (this.loading || this.loadingMore) return;
+          const request = ++this.moreRequest;
+          this.loadingMore = true;
+          try {
+            const finished = this.finishedCount;
+            const res = await this.$panel.api.get('media-hub/files?' + this.fileParams(this.files.length - finished, MEDIA_HUB_PAGE_SIZE));
+            if (request !== this.moreRequest) return;
+            const known = new Set(this.files.map(f => f.uuid));
+            const added = (res.data || []).filter(f => !known.has(f.uuid));
+            if (res.pagination) this.pagination = { ...res.pagination, total: res.pagination.total + finished };
+            this.files.push(...added);
+            // The order changed meanwhile (file renamed, or added by someone else)
+            if (!added.length && this.files.length < this.pagination.total) {
+              await this.loadFiles({ keep: true, extra: MEDIA_HUB_PAGE_SIZE });
+            }
+          } catch (e) {
+            if (request === this.moreRequest) this.fail('error.files', e);
+          } finally {
+            if (request === this.moreRequest) this.loadingMore = false;
+          }
+        },
+
+        // The list changed, so a running "load more" would not fit any more
+        cancelLoadMore() {
+          this.moreRequest++;
+          this.loadingMore = false;
         },
 
         // Keep the address bar in sync so reloads and shared links open the same folder.
@@ -220,10 +745,52 @@ window.panel.plugin('kirbycode/media-hub', {
           }
         },
 
-        selectFolder(path) {
+        async loadChecks() {
+          try {
+            const res = await this.$panel.api.get('media-hub/stats/unused');
+            this.checks = {
+              total:      res.total,
+              unused:     res.unused,
+              missingAlt: res.missingAlt,
+              duplicates: res.duplicates,
+              hasAudio:   res.hasAudio,
+            };
+          } catch (e) {
+            // non-critical
+          }
+        },
+
+        // Shows exactly the files behind the count, so every other filter is
+        // reset first. Type and search can narrow the result afterwards.
+        async setCheck(check) {
+          if (!(await this.leaveDetail())) return;
+          clearTimeout(this.searchTimer);
+          this.activeCheck      = this.activeCheck === check ? '' : check;
+          this.activeFolderPath = null;
+          this.activeFile       = null;
+          this.activeType       = '';
+          this.searchQuery      = '';
+          this.deselectAll(); // never keep files selected that are no longer visible
+          this.syncFolderUrl(null);
+          this.loadFiles();
+        },
+
+        async changeLanguage(event) {
+          const select = event.target;
+          const code   = select.value;
+          if (!(await this.leaveDetail())) {
+            select.value = this.currentLanguage;
+            return;
+          }
+          this.$panel.reload({ query: { language: code } });
+        },
+
+        async selectFolder(path) {
+          if (!(await this.leaveDetail())) return;
+          this.activeCheck      = '';
+          this.deselectAll();
           this.activeFolderPath = path;
           this.activeFile       = null;
-          this.pagination.page  = 1;
           this.syncFolderUrl(path);
           if (path && path.includes('/')) {
             const parent = path.split('/')[0];
@@ -240,102 +807,60 @@ window.panel.plugin('kirbycode/media-hub', {
           else this.expandedFolders.push(path);
         },
 
-        toggleSearch() {
-          this.showSearch = !this.showSearch;
-          if (!this.showSearch) {
-            this.searchQuery = '';
-            this.loadFiles();
-          }
-        },
-
         onSearchInput() {
+          this.leaveDuplicates();
+          this.deselectAll();
           clearTimeout(this.searchTimer);
           this.searchTimer = setTimeout(() => this.loadFiles(), 400);
         },
 
         setType(type) {
+          this.leaveDuplicates();
+          this.deselectAll();
           this.activeType = type;
           this.loadFiles();
         },
 
-        setTag(tag) {
-          this.activeTag = (this.activeTag === tag) ? '' : tag;
-          this.pagination.page = 1;
-          this.loadFiles();
+        setSort(by, dir) {
+          this.sort = { by, dir };
+          mediaHubRemember('sort', this.sort);
+          this.loadFiles({ keep: true });
         },
 
-        async loadTags() {
-          if (!this.isPro) return;
-          try {
-            const res = await this.$panel.api.get('media-hub/tags');
-            this.availableTags = res.data || [];
-          } catch (e) {
-            // non-critical
+        onSortSelected(event) {
+          this.setSort(...event.target.value.split('-'));
+        },
+
+        // Click on a column of the list: the second one reverses
+        sortByColumn(by) {
+          const reverse = this.sort.dir === 'asc' ? 'desc' : 'asc';
+          this.setSort(by, this.sort.by === by ? reverse : MEDIA_HUB_SORT[by]);
+        },
+
+        setViewMode(mode) {
+          if (this.viewMode === mode) return;
+          this.viewMode = mode;
+          mediaHubRemember('view', mode);
+          // Only the list shows dimensions and usage
+          if (mode === 'list') this.loadFiles({ keep: true });
+        },
+
+        // Search and type filter work on the file grid
+        leaveDuplicates() {
+          if (this.showDuplicates) {
+            this.activeCheck = '';
+            this.files       = [];
+            this.loading     = true;
           }
         },
 
-        async deleteTag(tag) {
-          if (!confirm(`Remove tag "${tag}" from all files? Files will not be deleted.`)) return;
-          try {
-            await this.$panel.api.delete('media-hub/tags/' + encodeURIComponent(tag));
-            if (this.activeTag === tag) this.activeTag = '';
-            await this.loadFiles();
-            await this.loadTags();
-            if (this.activeFile) {
-              const updated = this.files.find(f => f.id === this.activeFile.id);
-              if (updated) this.activeFile = updated;
-            }
-            this.$panel.notification.success(`Tag "${tag}" removed from all files.`);
-          } catch (e) {
-            const msg = e.status === 403 || e.code === 403
-              ? 'Only administrators can delete tags.'
-              : 'Could not delete tag.';
-            this.$panel.notification.error(msg);
-          }
-        },
-
-        async loadUploaders() {
-          if (!this.isPro) return;
-          try {
-            const res = await this.$panel.api.get('media-hub/uploaders');
-            this.uploaders = res.data || [];
-          } catch (e) {
-            // non-critical
-          }
-        },
-
-        openDatePicker(event) {
-          const wrap  = event.currentTarget.closest('.k-media-hub-date-wrap');
-          const input = wrap && wrap.querySelector('input[type="date"]');
-          if (!input) return;
-          try {
-            if (typeof input.showPicker === 'function') {
-              input.showPicker();
-            } else {
-              input.focus();
-              input.click();
-            }
-          } catch (e) {
-            input.focus();
-          }
-        },
-
-        onSmartFilterChange() {
-          clearTimeout(this.smartFilterTimer);
-          this.smartFilterTimer = setTimeout(() => this.loadFiles(), 500);
-        },
-
-        onSmartFilterSelect() {
-          this.loadFiles();
-        },
-
-        clearSmartFilter() {
-          this.smartFilter = { dateFrom: '', dateTo: '', uploadedBy: '', minSize: '', maxSize: '' };
-          this.loadFiles();
-        },
-
-        onPaginate(page) {
-          this.loadFiles(page);
+        toggleNewFolder() {
+          this.showNewFolder = !this.showNewFolder;
+          this.newFolderName = '';
+          if (!this.showNewFolder) return;
+          this.$nextTick(() => {
+            if (this.$refs.newFolderInput) this.$refs.newFolderInput.focus();
+          });
         },
 
         async createFolder() {
@@ -353,12 +878,12 @@ window.panel.plugin('kirbycode/media-hub', {
                 this.expandedFolders.push(parentPath);
               }
               this.statsRefreshKey++;
-              this.$panel.notification.success('Folder created');
+              this.done(this.mt('folder.created'));
             } else {
-              this.$panel.notification.error(res.message || 'Could not create folder');
+              this.$panel.notification.error(res.message || this.mt('error.folder.create'));
             }
           } catch (e) {
-            this.$panel.notification.error('Could not create folder: ' + (e.message || e));
+            this.fail('error.folder.create', e);
           }
           this.newFolderName = '';
           this.showNewFolder = false;
@@ -383,16 +908,19 @@ window.panel.plugin('kirbycode/media-hub', {
         async renameFolder(folder) {
           const title = this.renameFolderName.trim();
           if (this.renamingBusy) return;
-          if (!title || title === folder.title) {
+          // Saving an unchanged name is allowed: the one shown can be a slug made
+          // readable, and this stores it as the title
+          if (!title) {
             this.cancelRenameFolder();
             return;
           }
+          if (!(await this.leaveDetail())) return;
           this.renamingBusy = true;
           const encodedPath = encodeURIComponent(folder.path).replace(/%2F/g, '+');
           try {
             const res = await this.$panel.api.patch('media-hub/folders/' + encodedPath, { title });
             if (!res || res.status !== 'ok') {
-              this.$panel.notification.error((res && res.message) || 'Could not rename folder');
+              this.$panel.notification.error((res && res.message) || this.mt('error.folder.rename'));
               return;
             }
             const { oldPath, path } = res.data;
@@ -412,23 +940,31 @@ window.panel.plugin('kirbycode/media-hub', {
               this.activeFile = null;
               this.loadFiles();
             }
-            this.$panel.notification.success('Folder renamed');
+            this.done(this.mt('folder.renamed'));
           } catch (e) {
-            this.$panel.notification.error('Could not rename folder: ' + (e.message || e));
+            this.fail('error.folder.rename', e);
           } finally {
             this.renamingBusy = false;
           }
         },
 
         async deleteFolder(folder) {
-          if (!confirm('Delete folder "' + folder.title + '" and all its files?')) return;
+          if (this.deleteBusy) return;
+          this.deleteBusy = true;
+          const confirmed = await mediaHubConfirmDelete(
+            this,
+            { folder: folder.path },
+            this.mt('delete.folder', { name: folder.title })
+          );
+          this.deleteBusy = false;
+          if (!confirmed) return;
           const encodedPath = encodeURIComponent(folder.path).replace(/%2F/g, '+');
           try {
             const res = await this.$panel.api.delete('media-hub/folders/' + encodedPath);
             if (res && res.status === 'error') {
               // The request succeeded but the folder was not (fully) removed
               await this.loadFolders();
-              this.$panel.notification.error(res.message || 'Could not delete folder');
+              this.$panel.notification.error(res.message || this.mt('error.folder.delete'));
               return;
             }
             await this.loadFolders();
@@ -439,11 +975,180 @@ window.panel.plugin('kirbycode/media-hub', {
               this.syncFolderUrl(null);
               this.loadFiles();
             }
-            this.$panel.notification.success('Folder deleted');
+            this.done(this.mt('folder.deleted'));
           } catch (e) {
             // 403 can mean: not admin, no Media Hub access, or no delete permission —
             // the server message says which
-            this.$panel.notification.error('Could not delete folder: ' + (e.message || e));
+            this.fail('error.folder.delete', e);
+          }
+        },
+
+        startMoveFolder(folder) {
+          this.movingFolder     = folder.path;
+          this.moveFolderTarget = '';
+        },
+
+        cancelMoveFolder() {
+          this.movingFolder     = null;
+          this.moveFolderTarget = '';
+        },
+
+        moveFolderOptions(folder) {
+          const topPart = folder.path.split('/')[0];
+          const opts    = [{ path: '', label: this.mt('folder.root') }];
+          for (const f of this.localFolders) {
+            if (f.path === topPart) continue; // exclude self and its top-level ancestor
+            opts.push({ path: f.path, label: f.title });
+          }
+          return opts;
+        },
+
+        async moveFolder(folder) {
+          const ok = await this.doMoveFolder(folder, this.moveFolderTarget);
+          if (ok) this.cancelMoveFolder();
+        },
+
+        async doMoveFolder(folder, targetPath) {
+          if (!(await this.leaveDetail())) return false;
+          const encodedPath = encodeURIComponent(folder.path).replace(/%2F/g, '+');
+          try {
+            const res = await this.$panel.api.post('media-hub/folders/' + encodedPath + '/move', {
+              target: targetPath,
+            });
+            if (!res || res.status !== 'ok') {
+              this.$panel.notification.error((res && res.message) || this.mt('error.folder.move'));
+              return false;
+            }
+            const oldPath = (res.data && res.data.oldPath) || '';
+            const path    = (res.data && res.data.path)    || '';
+            const remap = p => {
+              if (typeof p !== 'string') return p;
+              if (p === oldPath) return path;
+              if (oldPath && p.startsWith(oldPath + '/')) return path + p.slice(oldPath.length);
+              return p;
+            };
+            this.expandedFolders = this.expandedFolders.map(remap);
+            const active = typeof this.activeFolderPath === 'string' ? remap(this.activeFolderPath) : this.activeFolderPath;
+            if (active !== this.activeFolderPath) {
+              this.activeFolderPath = active;
+              this.syncFolderUrl(active);
+            }
+            await this.loadFolders();
+            if (path !== oldPath) {
+              this.activeFile = null;
+              this.loadFiles();
+            }
+            this.done(this.mt('folder.moved'));
+            return true;
+          } catch (e) {
+            this.fail('error.folder.move', e);
+            return false;
+          }
+        },
+
+        onFolderDragStart(folder, event) {
+          this.draggingFolder = folder;
+          event.dataTransfer.effectAllowed = 'move';
+          event.dataTransfer.setData('text/plain', folder.path);
+        },
+
+        onFolderDragEnd() {
+          this.draggingFolder    = null;
+          this.dragOverFolder    = null;
+          this.dragReorderTarget = null;
+        },
+
+        onFolderDragOver(folderPath, event) {
+          if (!this.draggingFolder || this.draggingFolder.path === folderPath) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+
+          // Root zone or subfolder target → always "move into" mode
+          if (folderPath === '' || folderPath.includes('/')) {
+            this.dragOverFolder    = folderPath;
+            this.dragReorderTarget = null;
+            return;
+          }
+
+          // Subfolder being dragged → move-into mode only (can't reorder subfolders here)
+          if (this.draggingFolder.path.includes('/')) {
+            this.dragOverFolder    = folderPath;
+            this.dragReorderTarget = null;
+            return;
+          }
+
+          // Top-level drag over top-level: use y-position to decide mode
+          const rect = event.currentTarget.getBoundingClientRect();
+          const pct  = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5;
+
+          if (pct < 0.35) {
+            this.dragReorderTarget = { path: folderPath, position: 'before' };
+            this.dragOverFolder    = null;
+          } else if (pct > 0.65) {
+            this.dragReorderTarget = { path: folderPath, position: 'after' };
+            this.dragOverFolder    = null;
+          } else {
+            this.dragReorderTarget = null;
+            this.dragOverFolder    = folderPath;
+          }
+        },
+
+        onFolderDragEnter(folderPath) {
+          if (!this.draggingFolder || this.draggingFolder.path === folderPath) return;
+          this.dragOverFolder    = folderPath;
+          this.dragReorderTarget = null;
+        },
+
+        onFolderDragLeave(folderPath, event) {
+          const rt = event.relatedTarget;
+          if (rt && event.currentTarget.contains(rt)) return;
+          if (this.dragOverFolder === folderPath) this.dragOverFolder = null;
+          if (this.dragReorderTarget && this.dragReorderTarget.path === folderPath) {
+            this.dragReorderTarget = null;
+          }
+        },
+
+        async onFolderDrop(folderPath) {
+          if (!this.draggingFolder) return;
+          const folder        = this.draggingFolder;
+          const reorderTarget = this.dragReorderTarget;
+          this.draggingFolder    = null;
+          this.dragOverFolder    = null;
+          this.dragReorderTarget = null;
+
+          if (folder.path === folderPath && !reorderTarget) return;
+
+          if (reorderTarget) {
+            // Build new order: remove dragged folder, insert at desired position
+            const paths       = this.localFolders.map(f => f.path);
+            const currentIdx  = paths.indexOf(folder.path);
+            const targetIdx   = paths.indexOf(reorderTarget.path);
+            if (currentIdx === -1 || targetIdx === -1 || currentIdx === targetIdx) return;
+            paths.splice(currentIdx, 1);
+            const newTargetIdx = paths.indexOf(reorderTarget.path);
+            const insertAt     = reorderTarget.position === 'before' ? newTargetIdx : newTargetIdx + 1;
+            paths.splice(insertAt, 0, folder.path);
+            await this.reorderFolders(paths);
+            return;
+          }
+
+          if (folderPath !== '' && folderPath.includes('/')) {
+            this.$panel.notification.error(this.mt('folder.nosub'));
+            return;
+          }
+          await this.doMoveFolder(folder, folderPath);
+        },
+
+        async reorderFolders(orderedPaths) {
+          try {
+            const res = await this.$panel.api.post('media-hub/folders-reorder', { order: orderedPaths });
+            if (!res || res.status !== 'ok') {
+              this.$panel.notification.error((res && res.message) || this.mt('error.folder.sort'));
+              return;
+            }
+            await this.loadFolders();
+          } catch (e) {
+            this.fail('error.folder.sort', e);
           }
         },
 
@@ -459,22 +1164,26 @@ window.panel.plugin('kirbycode/media-hub', {
           }
         },
 
-        async onDrop(event) {
-          event.preventDefault();
-          const files = event.dataTransfer.files;
-          if (files && files.length) {
-            await this.uploadFiles(files);
-          }
-          this.$refs.dropzone.classList.remove('is-over');
+        // A file dropped next to the list must not replace the page
+        onPageDrag(event) {
+          if (mediaHubHasFiles(event)) event.preventDefault();
         },
 
-        onDragOver(event) {
-          event.preventDefault();
-          this.$refs.dropzone.classList.add('is-over');
+        // Files can be dropped anywhere on the list. Entering an element inside
+        // comes before leaving the one around it, so the events are counted.
+        onFilesDragEnter(event) {
+          if (!this.uploading && !this.showDuplicates && mediaHubHasFiles(event)) this.dragDepth++;
         },
 
-        onDragLeave() {
-          this.$refs.dropzone.classList.remove('is-over');
+        onFilesDragLeave(event) {
+          if (mediaHubHasFiles(event)) this.dragDepth = Math.max(0, this.dragDepth - 1);
+        },
+
+        onFilesDrop(event) {
+          this.dragDepth = 0;
+          if (this.uploading || this.showDuplicates || !mediaHubHasFiles(event)) return;
+          const files = Array.from(event.dataTransfer.files);
+          if (files.length) this.uploadFiles(files);
         },
 
         async uploadFiles(fileList) {
@@ -492,7 +1201,7 @@ window.panel.plugin('kirbycode/media-hub', {
               await mediaHubUploadFile(apiBase, this.currentUploadUrl, file);
               uploaded++;
             } catch (e) {
-              this.$panel.notification.error('Upload failed: ' + file.name + (e.message ? ' — ' + e.message : ''));
+              this.fail('error.upload', file.name + (e.message ? ' — ' + e.message : ''));
             }
           }
 
@@ -501,35 +1210,23 @@ window.panel.plugin('kirbycode/media-hub', {
           this.uploadTotal   = 0;
 
           if (uploaded > 0) {
-            this.$panel.notification.success(uploaded + ' file' + (uploaded > 1 ? 's' : '') + ' uploaded');
-            this.loadFiles();
+            this.done(this.mtn('uploaded', uploaded));
+            this.loadFiles({ keep: true });
             this.loadFolders();
-            this.loadTags();
-            this.loadUploaders();
             this.statsRefreshKey++;
           }
         },
 
-        toggleSelectionMode() {
-          this.selectionMode = !this.selectionMode;
-          if (!this.selectionMode) {
-            this.selectedFiles = [];
-            this.bulkAction    = '';
-          }
-        },
-
         toggleSelect(file) {
-          const idx = this.selectedFiles.indexOf(file.id);
+          const idx = this.selectedFiles.indexOf(file.uuid);
           if (idx > -1) this.selectedFiles.splice(idx, 1);
-          else this.selectedFiles.push(file.id);
+          else this.selectedFiles.push(file.uuid);
+          if (!this.selectedFiles.length) this.bulkAction = '';
         },
 
-        isFileSelected(file) {
-          return this.selectedFiles.includes(file.id);
-        },
-
-        selectAll() {
-          this.selectedFiles = this.files.map(f => f.id);
+        toggleSelectAll() {
+          if (this.isAllSelected) this.deselectAll();
+          else this.selectedFiles = this.files.map(f => f.uuid);
         },
 
         deselectAll() {
@@ -537,110 +1234,162 @@ window.panel.plugin('kirbycode/media-hub', {
           this.bulkAction    = '';
         },
 
+        downloadSelected() {
+          mediaHubDownload(this.selection);
+        },
+
+        encodedIds(files) {
+          return files.map(f => encodeURIComponent(f.id).replace(/%2F/g, '+'));
+        },
+
         setBulkAction(action) {
           this.bulkAction = (this.bulkAction === action) ? '' : action;
         },
 
         async doBulkDelete() {
-          if (!this.selectedFiles.length) return;
-          if (!confirm('Delete ' + this.selectedFiles.length + ' file(s)? This cannot be undone.')) return;
-          const ids = this.selectedFiles.map(id => encodeURIComponent(id).replace(/%2F/g, '+'));
-          try {
-            const res = await this.$panel.api.post('media-hub/bulk/delete', { ids });
-            this.$panel.notification.success(res.deleted + ' file(s) deleted');
-            if (res.errors && res.errors.length) this.$panel.notification.error(res.errors[0]);
-            this.selectedFiles = []; this.bulkAction = '';
-            this.loadFiles(); this.loadFolders(); this.loadTags(); this.loadUploaders();
-            this.statsRefreshKey++;
-          } catch (e) {
-            const msg = e.status === 403 || e.code === 403
-              ? 'You are not allowed to delete these files.'
-              : 'Bulk delete failed: ' + (e.message || e);
-            this.$panel.notification.error(msg);
-          }
+          if (!this.selection.length || this.deleteBusy) return;
+          // Exactly the files that were checked get deleted, even if the
+          // selection changes while the check is running
+          const selected = [...this.selection];
+          this.deleteBusy = true;
+          const confirmed = await mediaHubConfirmDelete(
+            this,
+            { ids: selected.map(f => f.id) },
+            this.mt('delete.files', { count: selected.length })
+          );
+          this.deleteBusy = false;
+          if (!confirmed) return;
+          await this.bulkRequest('delete', { ids: this.encodedIds(selected) }, 'deleted', 'error.delete');
         },
 
-        async doBulkMove() {
-          if (!this.selectedFiles.length) return;
-          const ids = this.selectedFiles.map(id => encodeURIComponent(id).replace(/%2F/g, '+'));
-          try {
-            const res = await this.$panel.api.post('media-hub/bulk/move', {
-              ids,
-              targetFolder: this.bulkMove.targetFolder,
-            });
-            this.$panel.notification.success(res.moved + ' file(s) moved');
-            if (res.errors && res.errors.length) this.$panel.notification.error(res.errors[0]);
-            this.selectedFiles = []; this.bulkAction = '';
-            this.loadFiles(); this.loadFolders(); this.statsRefreshKey++;
-          } catch (e) {
-            this.$panel.notification.error('Bulk move failed: ' + (e.message || e));
-          }
+        doBulkMove() {
+          return this.bulkRequest('move', {
+            ids:          this.encodedIds(this.selection),
+            targetFolder: this.bulkMove.targetFolder,
+          }, 'moved', 'error.move');
         },
 
         async doBulkRename() {
-          if (!this.selectedFiles.length || !this.bulkRename.pattern.trim()) return;
-          const ids = this.selectedFiles.map(id => encodeURIComponent(id).replace(/%2F/g, '+'));
+          const pattern = this.bulkRename.pattern.trim();
+          if (!pattern) return;
+          await this.bulkRequest('rename', {
+            ids:     this.encodedIds(this.selection),
+            pattern,
+            startAt: this.bulkRename.startAt || 1,
+          }, 'renamed', 'error.rename');
+        },
+
+        /**
+         * Changes the selected files. The detail panel closes first: its file can
+         * be one of them, and then have another id or be gone.
+         * @param done  key of the message, and name of the number in the answer
+         * @param error key of the message if it failed
+         */
+        async bulkRequest(action, body, done, error) {
+          if (!body.ids.length || this.bulkBusy) return;
+          this.bulkBusy = true;
           try {
-            const res = await this.$panel.api.post('media-hub/bulk/rename', {
-              ids,
-              pattern: this.bulkRename.pattern.trim(),
-              startAt: this.bulkRename.startAt || 1,
-            });
-            this.$panel.notification.success(res.renamed + ' file(s) renamed');
+            if (!(await this.closeDetail())) return;
+            const res = await this.$panel.api.post('media-hub/bulk/' + action, body);
+            if (res.status === 'error') throw new Error(res.message || '');
+            if (res[done]) this.done(this.mtn(done, res[done]));
             if (res.errors && res.errors.length) this.$panel.notification.error(res.errors[0]);
-            this.selectedFiles = []; this.bulkAction = '';
-            this.loadFiles();
+            this.deselectAll();
+            this.loadFiles({ keep: true });
+            this.loadFolders();
+            this.statsRefreshKey++;
           } catch (e) {
-            this.$panel.notification.error('Bulk rename failed: ' + (e.message || e));
+            this.fail(error, e);
+          } finally {
+            this.bulkBusy = false;
           }
         },
 
-        async doBulkTag() {
-          if (!this.selectedFiles.length || !this.bulkTag.tagInput.trim()) return;
-          const tags = this.bulkTag.tagInput.split(',').map(t => t.trim()).filter(Boolean);
-          if (!tags.length) { this.$panel.notification.error('Enter at least one tag'); return; }
-          const ids = this.selectedFiles.map(id => encodeURIComponent(id).replace(/%2F/g, '+'));
-          try {
-            const res = await this.$panel.api.post('media-hub/bulk/tag', {
-              ids,
-              tags,
-              action: this.bulkTag.action,
-            });
-            this.$panel.notification.success(res.updated + ' file(s) updated');
-            if (res.errors && res.errors.length) this.$panel.notification.error(res.errors[0]);
-            this.selectedFiles = []; this.bulkAction = '';
-            this.loadFiles(); this.loadTags();
-          } catch (e) {
-            this.$panel.notification.error('Bulk tag failed: ' + (e.message || e));
-          }
-        },
-
-        openFile(file) {
-          if (this.selectionMode) { this.toggleSelect(file); return; }
+        async openFile(file) {
+          if (this.activeFile && this.activeFile.uuid === file.uuid) return;
+          if (!(await this.leaveDetail())) return;
           this.activeFile = file;
+          this.loadFileInfo();
         },
 
-        closeDetail() {
+        // What the list doesn't contain. Only these fields: the texts may have
+        // been changed and saved before the answer arrives.
+        async loadFileInfo() {
+          if (!this.activeFile) return;
+          const uuid = this.activeFile.uuid;
+          try {
+            const res = await this.$panel.api.get('media-hub/files/' + encodeURIComponent('file://' + uuid).replace(/%2F/g, '+'));
+            if (!this.activeFile || this.activeFile.uuid !== uuid) return;
+            const { width, height, canUpdate, canReplace, canRename } = res;
+            this.activeFile = { ...this.activeFile, width, height, canUpdate, canReplace, canRename };
+          } catch (e) {
+            // non-critical: no dimensions, and the server checks permissions anyway
+          }
+        },
+
+        leaveDetail() {
+          return mediaHubLeave(this, this.$refs.detail);
+        },
+
+        async closeDetail() {
+          if (!(await this.leaveDetail())) return false;
           this.activeFile = null;
+          if (this.finishedCount) this.loadFiles({ keep: true });
+          return true;
+        },
+
+        // Previous (-1) or next (1) file of the list
+        async stepFile(direction) {
+          if (this.stepping || this.activeIndex < 0) return;
+          const uuid = this.activeFile.uuid;
+          this.stepping = true;
+          try {
+            if (direction > 0 && this.activeIndex === this.files.length - 1 && this.hasNext) {
+              await this.loadMore();
+              // Closed, or another file opened meanwhile
+              if (!this.activeFile || this.activeFile.uuid !== uuid || this.activeIndex < 0) return;
+            }
+            const file = this.files[this.activeIndex + direction];
+            if (!file) return;
+            await this.openFile(file);
+            await this.$nextTick();
+            const open = this.$el.querySelector('.k-media-hub-content .is-open');
+            if (open) open.scrollIntoView({ block: 'nearest' });
+          } finally {
+            this.stepping = false;
+          }
+        },
+
+        // Escape closes the form of the selection bar, then the detail panel.
+        // The arrow keys go through the files.
+        onKeydown(e) {
+          if (!(this.activeFile || this.bulkAction) || e.defaultPrevented || e.isComposing) return;
+          if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+          // Something on top of the panel comes first
+          if (document.querySelector('dialog[open]')) return;
+
+          const target = e.target;
+          if (e.key === 'Escape') {
+            if (target.type === 'search' && target.value) return; // clears the search
+            e.preventDefault();
+            if (this.bulkAction) this.bulkAction = '';
+            else this.closeDetail();
+          } else if (this.activeFile && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+            const isField = /^(INPUT|TEXTAREA|SELECT|VIDEO)$/.test(target.tagName) && target.type !== 'checkbox';
+            if (target.isContentEditable || isField) return;
+            e.preventDefault();
+            this.stepFile(e.key === 'ArrowLeft' ? -1 : 1);
+          }
         },
 
         onFileUpdated(updated) {
-          const idx = this.files.findIndex(f => f.id === updated.id);
-          if (idx > -1) this.files.splice(idx, 1, updated);
-          this.activeFile = updated;
-          this.loadTags();
-        },
-
-        async quickDeleteFile(file) {
-          if (!confirm('Delete "' + file.filename + '"? This cannot be undone.')) return;
-          const encodedId = encodeURIComponent(file.id).replace(/%2F/g, '+');
-          try {
-            await this.$panel.api.delete('media-hub/files/' + encodedId + '/delete');
-            this.onFileDeleted(file.id);
-            this.$panel.notification.success('File deleted');
-          } catch (e) {
-            this.$panel.notification.error('Delete failed: ' + (e.message || e));
-          }
+          const idx    = this.files.findIndex(f => f.uuid === updated.uuid);
+          const isOpen = this.activeFile && this.activeFile.uuid === updated.uuid;
+          const before = this.files[idx] || (isOpen && this.activeFile);
+          // The list also knows the number of pages using the file
+          if (idx > -1) this.files.splice(idx, 1, { ...this.files[idx], ...updated });
+          if (isOpen) this.activeFile = updated;
+          if (!before || before.altMissing !== updated.altMissing) this.loadChecks();
         },
 
         async loadFolders() {
@@ -653,35 +1402,34 @@ window.panel.plugin('kirbycode/media-hub', {
         },
 
         onFileDeleted(fileId) {
-          this.files      = this.files.filter(f => f.id !== fileId);
-          this.activeFile = null;
+          const before = this.files.length;
+          this.cancelLoadMore();
+          this.files = this.files.filter(f => f.id !== fileId);
+          this.pagination.total -= before - this.files.length;
+          if (this.activeFile && this.activeFile.id === fileId) this.activeFile = null;
           this.statsRefreshKey++;
           this.loadFolders();
-          this.loadTags();
-          this.loadUploaders();
         },
 
-        async onFileOptimized({ id, uuid, converted, newId }) {
-          if (converted && newId) {
-            // File ID changed (JPEG/PNG → WebP) — reload list and find the new file by UUID
-            await this.loadFiles();
-            const found = this.files.find(f => f.uuid === uuid);
-            this.activeFile = found || null;
-          } else {
-            // Compressed in-place — re-fetch same file to show updated size
-            try {
-              const encoded = encodeURIComponent(id).replace(/%2F/g, '+');
-              const res     = await this.$panel.api.get('media-hub/files/' + encoded);
-              if (res && res.id) {
-                this.activeFile = res;
-                const idx = this.files.findIndex(f => f.id === id);
-                if (idx !== -1) this.files[idx] = res;
-              }
-            } catch (e) {
-              // non-critical
-            }
+        async onFileOptimized({ uuid, converted }) {
+          const isOpen = () => this.activeFile && this.activeFile.uuid === uuid;
+          // File ID changed (JPEG/PNG → WebP)
+          if (converted) await this.loadFiles({ keep: true });
+          try {
+            const res = await this.$panel.api.get('media-hub/files/' + encodeURIComponent('file://' + uuid).replace(/%2F/g, '+'));
+            const idx = this.files.findIndex(f => f.uuid === uuid);
+            if (idx !== -1) this.files.splice(idx, 1, { ...this.files[idx], ...res });
+            if (isOpen()) this.activeFile = res;
+          } catch (e) {
+            // non-critical
           }
           this.statsRefreshKey++;
+        },
+
+        // Another id, and perhaps not in this list any more: same as a converted file
+        onFileMoved(uuid) {
+          this.loadFolders();
+          return this.onFileOptimized({ uuid, converted: true });
         },
 
         // A rename changes id and filename but keeps the UUID, so the replace
@@ -694,8 +1442,8 @@ window.panel.plugin('kirbycode/media-hub', {
         onFileReplaced(updated) {
           if (!updated || !updated.uuid) return;
           const idx = this.files.findIndex(f => f.uuid === updated.uuid);
-          if (idx !== -1) this.files.splice(idx, 1, updated);
-          this.activeFile = updated;
+          if (idx !== -1) this.files.splice(idx, 1, { ...this.files[idx], ...updated });
+          if (this.activeFile && this.activeFile.uuid === updated.uuid) this.activeFile = updated;
           this.statsRefreshKey++;
         },
       },
@@ -704,125 +1452,82 @@ window.panel.plugin('kirbycode/media-hub', {
       // without it the view takes over the whole screen
       template: `
         <k-panel-inside class="k-media-hub-area">
-        <div class="k-media-hub-view" :class="{ 'has-detail': !!activeFile }">
+        <div class="k-media-hub-view" @dragover="onPageDrag" @drop="onPageDrag">
 
-          <!-- Top navigation bar -->
-          <div class="k-media-hub-topbar">
-            <div class="k-media-hub-breadcrumb">
-              <a :href="panelUrl" title="Back to Panel">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
-                Panel
-              </a>
-              <span class="k-media-hub-breadcrumb-sep">/</span>
-              <span class="k-media-hub-breadcrumb-current k-media-hub-breadcrumb-link" @click="selectFolder(null)">Media Hub</span>
-              <a
-                :href="panelUrl + '/media-hub/license'"
-                :class="['k-media-hub-license-badge', isPro ? 'k-media-hub-license-badge--pro' : 'k-media-hub-license-badge--free']"
-                title="License status"
+          <!-- Update available banner -->
+          <div v-if="updateAvailable" class="k-media-hub-update-bar">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            {{ mt('update.available', { version: latestVersion }) }}
+            <a href="https://packagist.org/packages/kirbycode/media-hub-pro" target="_blank" rel="noopener">{{ mt('update.changelog') }}</a>
+            <span>· {{ mt('update.command') }} <code>composer update kirbycode/media-hub-pro</code></span>
+          </div>
+
+          <div class="k-media-hub-toolbar">
+            <input
+              v-model="searchQuery"
+              type="search"
+              :aria-label="mt('search')"
+              :placeholder="mt('search')"
+              class="k-media-hub-input k-media-hub-search-input"
+              @input="onSearchInput"
+            />
+            <k-media-hub-type-filter :active="activeType" :audio="!!checks.hasAudio" @change="setType" />
+            <div class="k-media-hub-toolbar-end">
+              <select
+                class="k-media-hub-input k-media-hub-select k-media-hub-sort"
+                :value="sortValue"
+                :disabled="showDuplicates"
+                :aria-label="mt('sort')"
+                :title="mt('sort')"
+                @change="onSortSelected"
               >
-                <svg v-if="isPro" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                <svg v-else width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                {{ isPro ? 'Pro' : 'Free' }}
-              </a>
-              <template v-if="activeFolderPath">
-                <template v-for="crumb in breadcrumbs">
-                  <span :key="crumb.path + ':sep'" class="k-media-hub-breadcrumb-sep">/</span>
-                  <span :key="crumb.path" class="k-media-hub-breadcrumb-current k-media-hub-breadcrumb-link" @click="selectFolder(crumb.path)">{{ crumb.title }}</span>
-                </template>
-              </template>
-            </div>
-            <div class="k-media-hub-topbar-actions">
-              <div class="k-media-hub-topbar-btn-group">
-                <button class="k-media-hub-btn" @click="toggleSearch" title="Search files">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                  Search
+                <option v-for="o in sortOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+              <div class="k-media-hub-view-switch">
+                <button type="button" :class="{ active: viewMode === 'grid' }" :aria-pressed="viewMode === 'grid' ? 'true' : 'false'" :disabled="showDuplicates" :title="mt('view.grid')" :aria-label="mt('view.grid')" @click="setViewMode('grid')">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg>
                 </button>
-                <button class="k-media-hub-btn" @click="showNewFolder = !showNewFolder">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
-                  New Folder
+                <button type="button" :class="{ active: viewMode === 'list' }" :aria-pressed="viewMode === 'list' ? 'true' : 'false'" :disabled="showDuplicates" :title="mt('view.list')" :aria-label="mt('view.list')" @click="setViewMode('list')">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
                 </button>
-                <template v-if="isPro">
-                  <button
-                    :class="['k-media-hub-btn', { 'k-media-hub-btn--active': showDuplicates }]"
-                    @click="showDuplicates = !showDuplicates; if(showDuplicates){ selectionMode=false; selectedFiles=[]; }"
-                    title="Find duplicate files"
-                  >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                    Duplicates
-                  </button>
-                  <button
-                    :class="['k-media-hub-btn', { 'k-media-hub-btn--active': selectionMode }]"
-                    @click="toggleSelectionMode"
-                    title="Toggle selection mode"
-                  >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="5" height="5" rx="1"/><polyline points="9 5 11 7 15 3"/></svg>
-                    Select
-                  </button>
-                </template>
-                <template v-else>
-                  <a :href="panelUrl + '/media-hub/license'" class="k-media-hub-btn k-media-hub-btn--locked" title="Duplicate Detection — requires Pro Smart">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                    Duplicates
-                  </a>
-                  <a :href="panelUrl + '/media-hub/license'" class="k-media-hub-btn k-media-hub-btn--locked" title="Bulk Operations — requires Pro Smart">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                    Select
-                  </a>
-                </template>
               </div>
-              <button class="k-media-hub-btn k-media-hub-btn--primary" @click="triggerUpload">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
-                Upload
+              <select
+                v-if="languages.length > 1"
+                class="k-media-hub-input k-media-hub-select k-media-hub-language"
+                :value="currentLanguage"
+                :aria-label="mt('language')"
+                :title="mt('language')"
+                @change="changeLanguage"
+              >
+                <option v-for="lang in languages" :key="lang.code" :value="lang.code">{{ lang.name }}</option>
+              </select>
+              <button type="button" class="k-media-hub-btn k-media-hub-btn--primary k-media-hub-upload-btn" :disabled="uploading" @click="triggerUpload">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
+                {{ mt('upload') }}
               </button>
               <input ref="fileInput" type="file" multiple style="display:none" @change="handleFileInput" />
             </div>
           </div>
 
-          <!-- Update available banner -->
-          <div v-if="updateAvailable" class="k-media-hub-update-bar">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-            Media Hub Pro <strong>v{{ latestVersion }}</strong> is available —
-            <a href="https://packagist.org/packages/kirbycode/media-hub-pro" target="_blank" rel="noopener">View changelog</a>
-            &nbsp;·&nbsp; Run <code>composer update kirbycode/media-hub-pro</code> to upgrade.
-          </div>
-
-          <!-- Stats bar -->
-          <k-media-hub-stats :key="statsRefreshKey" :api-url="apiUrl" />
-
-          <!-- New folder form -->
-          <div v-if="showNewFolder" class="k-media-hub-new-folder">
-            <template v-if="parentForNewFolder && !isPro">
-              <k-media-hub-upgrade feature="2-level Subfolders" />
-              <button class="k-media-hub-btn" @click="showNewFolder = false; newFolderName = ''">Cancel</button>
-            </template>
-            <template v-else>
-              <small v-if="parentForNewFolder" class="k-media-hub-new-folder-hint">Subfolder in: {{ parentForNewFolder }}</small>
-              <input
-                v-model="newFolderName"
-                type="text"
-                placeholder="Folder name…"
-                class="k-media-hub-input"
-                @keyup.enter="createFolder"
-                @keyup.escape="showNewFolder = false"
-                autofocus
-              />
-              <button class="k-media-hub-btn k-media-hub-btn--primary" @click="createFolder">Create</button>
-              <button class="k-media-hub-btn" @click="showNewFolder = false">Cancel</button>
-            </template>
-          </div>
-
           <div class="k-media-hub-layout">
 
             <!-- Sidebar -->
-            <nav class="k-media-hub-sidebar">
-              <div class="k-media-hub-sidebar-label">Folders</div>
+            <nav class="k-media-hub-sidebar"
+              @dragover.prevent="onFolderDragOver('', $event)"
+              @drop.prevent="onFolderDrop('')"
+            >
+              <div class="k-media-hub-sidebar-label">{{ mt('folders') }}</div>
               <ul class="k-media-hub-folder-list">
                 <li
-                  :class="{ active: !activeFolderPath }"
+                  :class="['k-media-hub-nav', { active: !activeFolderPath && !activeCheck, 'drag-over': dragOverFolder === '' }]"
                   @click="selectFolder(null)"
+                  @dragover.prevent.stop="onFolderDragOver('', $event)"
+                  @dragenter.stop="onFolderDragEnter('')"
+                  @dragleave.stop="onFolderDragLeave('', $event)"
+                  @drop.prevent.stop="onFolderDrop('')"
                 >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/></svg>
-                  All Files
+                  <span class="k-media-hub-folder-name">{{ mt('allfiles') }}</span>
+                  <span v-if="checks.total !== null" class="k-media-hub-folder-count">{{ checks.total }}</span>
                 </li>
                 <li
                   v-for="folder in localFolders"
@@ -830,23 +1535,16 @@ window.panel.plugin('kirbycode/media-hub', {
                   class="k-media-hub-folder-entry"
                 >
                   <div
-                    :class="['k-media-hub-folder-row', { active: activeFolderPath === folder.path }]"
+                    :class="['k-media-hub-nav', 'k-media-hub-folder-row', { active: activeFolderPath === folder.path, 'drag-over': dragOverFolder === folder.path, dragging: draggingFolder && draggingFolder.path === folder.path, 'drag-insert-before': dragReorderTarget && dragReorderTarget.path === folder.path && dragReorderTarget.position === 'before', 'drag-insert-after': dragReorderTarget && dragReorderTarget.path === folder.path && dragReorderTarget.position === 'after' }]"
                     @click="selectFolder(folder.path)"
+                    :draggable="renamingFolder !== folder.path"
+                    @dragstart="onFolderDragStart(folder, $event)"
+                    @dragend="onFolderDragEnd"
+                    @dragover.prevent.stop="onFolderDragOver(folder.path, $event)"
+                    @dragenter.stop="onFolderDragEnter(folder.path)"
+                    @dragleave.stop="onFolderDragLeave(folder.path, $event)"
+                    @drop.prevent.stop="onFolderDrop(folder.path)"
                   >
-                    <button
-                      v-if="folder.children && folder.children.length"
-                      type="button"
-                      class="k-media-hub-folder-expand"
-                      @click.stop="toggleExpand(folder.path)"
-                      :title="expandedFolders.includes(folder.path) ? 'Collapse' : 'Expand'"
-                    >
-                      <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
-                           :style="{ transform: expandedFolders.includes(folder.path) ? 'rotate(90deg)' : 'none', transition: 'transform 0.15s' }">
-                        <polyline points="9 18 15 12 9 6"/>
-                      </svg>
-                    </button>
-                    <span v-else class="k-media-hub-folder-expand-space"></span>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
                     <input
                       v-if="renamingFolder === folder.path"
                       v-model="renameFolderName"
@@ -859,21 +1557,49 @@ window.panel.plugin('kirbycode/media-hub', {
                       @blur="cancelRenameFolder"
                     />
                     <template v-else>
-                      <span class="k-media-hub-folder-name">{{ folder.title }}</span>
+                      <span class="k-media-hub-folder-name" :title="folder.title">{{ folder.title }}</span>
+                      <button
+                        v-if="folder.children && folder.children.length"
+                        type="button"
+                        class="k-media-hub-folder-expand"
+                        @click.stop="toggleExpand(folder.path)"
+                        :title="expandedFolders.includes(folder.path) ? mt('folder.collapse') : mt('folder.expand')"
+                      >
+                        <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+                             :style="{ transform: expandedFolders.includes(folder.path) ? 'rotate(90deg)' : 'none', transition: 'transform 0.15s' }">
+                          <polyline points="9 18 15 12 9 6"/>
+                        </svg>
+                      </button>
                       <span class="k-media-hub-folder-count">{{ folder.fileCount }}</span>
-                      <button
-                        v-if="isPro && canRenameFolders"
-                        class="k-media-hub-folder-rename"
-                        @click.stop="startRenameFolder(folder)"
-                        title="Rename folder"
-                      ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
-                      <button
-                        v-if="isAdmin"
-                        class="k-media-hub-folder-delete"
-                        @click.stop="deleteFolder(folder)"
-                        title="Delete folder"
-                      >×</button>
+                      <span class="k-media-hub-folder-actions">
+                        <button
+                          v-if="isPro && canRenameFolders"
+                          class="k-media-hub-folder-rename"
+                          @click.stop="startRenameFolder(folder)"
+                          :title="mt('folder.rename')"
+                        ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
+                        <button
+                          v-if="isPro && canMoveFolders"
+                          class="k-media-hub-folder-move"
+                          @click.stop="startMoveFolder(folder)"
+                          :title="mt('folder.move')"
+                        ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>
+                        <button
+                          v-if="isAdmin"
+                          class="k-media-hub-folder-delete"
+                          @click.stop="deleteFolder(folder)"
+                          :title="mt('folder.remove')"
+                        >×</button>
+                      </span>
                     </template>
+                  </div>
+                  <div v-if="movingFolder === folder.path" class="k-media-hub-folder-move-panel" @click.stop>
+                    <span class="k-media-hub-folder-move-label">{{ mt('folder.move.to') }}</span>
+                    <select v-model="moveFolderTarget" class="k-media-hub-folder-move-select">
+                      <option v-for="opt in moveFolderOptions(folder)" :key="opt.path" :value="opt.path">{{ opt.label }}</option>
+                    </select>
+                    <button class="k-media-hub-btn k-media-hub-btn--primary" @click.stop="moveFolder(folder)">{{ mt('move') }}</button>
+                    <button class="k-media-hub-btn" @click.stop="cancelMoveFolder">{{ mt('cancel') }}</button>
                   </div>
                   <ul
                     v-if="folder.children && folder.children.length && expandedFolders.includes(folder.path)"
@@ -882,10 +1608,12 @@ window.panel.plugin('kirbycode/media-hub', {
                     <li
                       v-for="sub in folder.children"
                       :key="sub.path"
-                      :class="['k-media-hub-subfolder-item', { active: activeFolderPath === sub.path }]"
+                      :class="['k-media-hub-nav', 'k-media-hub-subfolder-item', { active: activeFolderPath === sub.path, dragging: draggingFolder && draggingFolder.path === sub.path }]"
                       @click="selectFolder(sub.path)"
+                      :draggable="renamingFolder !== sub.path"
+                      @dragstart="onFolderDragStart(sub, $event)"
+                      @dragend="onFolderDragEnd"
                     >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
                       <input
                         v-if="renamingFolder === sub.path"
                         v-model="renameFolderName"
@@ -898,297 +1626,246 @@ window.panel.plugin('kirbycode/media-hub', {
                         @blur="cancelRenameFolder"
                       />
                       <template v-else>
-                        <span class="k-media-hub-folder-name">{{ sub.title }}</span>
+                        <span class="k-media-hub-folder-name" :title="sub.title">{{ sub.title }}</span>
                         <span class="k-media-hub-folder-count">{{ sub.fileCount }}</span>
-                        <button
-                          v-if="isPro && canRenameFolders"
-                          class="k-media-hub-folder-rename"
-                          @click.stop="startRenameFolder(sub)"
-                          title="Rename folder"
-                        ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
-                        <button
-                          v-if="isAdmin"
-                          class="k-media-hub-folder-delete"
-                          @click.stop="deleteFolder(sub)"
-                          title="Delete folder"
-                        >×</button>
+                        <span class="k-media-hub-folder-actions">
+                          <button
+                            v-if="isPro && canRenameFolders"
+                            class="k-media-hub-folder-rename"
+                            @click.stop="startRenameFolder(sub)"
+                            :title="mt('folder.rename')"
+                          ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>
+                          <button
+                            v-if="isPro && canMoveFolders"
+                            class="k-media-hub-folder-move"
+                            @click.stop="startMoveFolder(sub)"
+                            :title="mt('folder.move')"
+                          ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>
+                          <button
+                            v-if="isAdmin"
+                            class="k-media-hub-folder-delete"
+                            @click.stop="deleteFolder(sub)"
+                            :title="mt('folder.remove')"
+                          >×</button>
+                        </span>
                       </template>
+                      <div v-if="movingFolder === sub.path" class="k-media-hub-folder-move-panel k-media-hub-folder-move-panel--sub" @click.stop>
+                        <span class="k-media-hub-folder-move-label">{{ mt('folder.move.to') }}</span>
+                        <select v-model="moveFolderTarget" class="k-media-hub-folder-move-select">
+                          <option v-for="opt in moveFolderOptions(sub)" :key="opt.path" :value="opt.path">{{ opt.label }}</option>
+                        </select>
+                        <button class="k-media-hub-btn k-media-hub-btn--primary" @click.stop="moveFolder(sub)">{{ mt('move') }}</button>
+                        <button class="k-media-hub-btn" @click.stop="cancelMoveFolder">{{ mt('cancel') }}</button>
+                      </div>
                     </li>
                   </ul>
                 </li>
               </ul>
 
-              <!-- Tags filter -->
-              <div class="k-media-hub-sidebar-section">
-                <div class="k-media-hub-sidebar-label">Tags</div>
-                <template v-if="isPro">
-                  <div v-if="availableTags.length" class="k-media-hub-tag-list">
-                    <div
-                      v-for="t in availableTags"
-                      :key="t.tag"
-                      :class="['k-media-hub-tag-btn', { active: activeTag === t.tag }]"
-                      @click="setTag(t.tag)"
-                    >
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
-                      <span class="k-media-hub-folder-name">{{ t.tag }}</span>
-                      <span class="k-media-hub-tag-count">{{ t.count }}</span>
-                      <button
-                        v-if="isAdmin"
-                        type="button"
-                        class="k-media-hub-tag-delete"
-                        title="Delete tag globally"
-                        @click.stop="deleteTag(t.tag)"
-                      >×</button>
-                    </div>
-                  </div>
-                  <p v-else class="k-media-hub-sidebar-empty">No tags yet.</p>
+              <!-- Drop zone: appears below folder list when dragging a folder -->
+              <div
+                v-show="draggingFolder"
+                :class="['k-media-hub-root-drop-zone', { active: dragOverFolder === '' }]"
+                @dragover.prevent.stop="onFolderDragOver('', $event)"
+                @dragenter.stop="onFolderDragEnter('')"
+                @dragleave.stop="onFolderDragLeave('', $event)"
+                @drop.prevent.stop="onFolderDrop('')"
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                {{ mt('folder.move.root') }}
+              </div>
+
+              <button v-if="!showNewFolder" type="button" class="k-media-hub-new-folder-btn" @click="toggleNewFolder">+ {{ mt('folder.new') }}</button>
+              <div v-else class="k-media-hub-new-folder">
+                <k-media-hub-upgrade v-if="parentForNewFolder && !isPro" :feature="mt('pro.feature.subfolders')" />
+                <template v-else>
+                  <small v-if="parentForNewFolder">{{ mt('folder.in', { name: parentForNewFolder }) }}</small>
+                  <input
+                    ref="newFolderInput"
+                    v-model="newFolderName"
+                    type="text"
+                    :aria-label="mt('folder.name')"
+                    :placeholder="mt('folder.name')"
+                    class="k-media-hub-input"
+                    @keydown.enter.prevent="createFolder"
+                    @keydown.esc.prevent="toggleNewFolder"
+                  />
+                  <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click="createFolder">{{ mt('folder.create') }}</button>
                 </template>
-                <k-media-hub-upgrade v-else feature="Tags & Tag Cloud" :compact="true" />
+                <button type="button" class="k-media-hub-btn" @click="toggleNewFolder">{{ mt('cancel') }}</button>
               </div>
 
-              <!-- Smart Filter (Pro) -->
-              <div v-if="isPro" class="k-media-hub-sidebar-section">
-                <div class="k-media-hub-sf-header" @click="smartFilterOpen = !smartFilterOpen">
-                  <span class="k-media-hub-sidebar-label k-media-hub-sf-label">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
-                    Smart Filter
-                    <span v-if="activeSmartFilterCount" class="k-media-hub-sf-badge">{{ activeSmartFilterCount }}</span>
-                  </span>
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" :style="{ transform: smartFilterOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.15s' }"><polyline points="6 9 12 15 18 9"/></svg>
-                </div>
-                <div v-if="smartFilterOpen" class="k-media-hub-sf-body">
-
-                  <!-- Upload date range -->
-                  <div class="k-media-hub-sf-group">
-                    <label class="k-media-hub-sf-label-small">Date From</label>
-                    <div class="k-media-hub-date-wrap">
-                      <input type="date" v-model="smartFilter.dateFrom" class="k-media-hub-input k-media-hub-sf-input k-media-hub-date-input" @change="onSmartFilterSelect" />
-                      <button type="button" class="k-media-hub-date-btn" @click="openDatePicker($event)" title="Pick date">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-                      </button>
-                    </div>
-                  </div>
-                  <div class="k-media-hub-sf-group">
-                    <label class="k-media-hub-sf-label-small">Date To</label>
-                    <div class="k-media-hub-date-wrap">
-                      <input type="date" v-model="smartFilter.dateTo" class="k-media-hub-input k-media-hub-sf-input k-media-hub-date-input" @change="onSmartFilterSelect" />
-                      <button type="button" class="k-media-hub-date-btn" @click="openDatePicker($event)" title="Pick date">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
-                      </button>
-                    </div>
-                  </div>
-
-                  <!-- Uploaded by (only shown if more than one uploader) -->
-                  <div v-if="uploaders.length > 0" class="k-media-hub-sf-group">
-                    <label class="k-media-hub-sf-label-small">Uploaded By</label>
-                    <select v-model="smartFilter.uploadedBy" class="k-media-hub-input k-media-hub-sf-input" @change="onSmartFilterSelect">
-                      <option value="">All users</option>
-                      <option v-for="u in uploaders" :key="u" :value="u">{{ u }}</option>
-                    </select>
-                  </div>
-
-                  <!-- File size range in KB -->
-                  <div class="k-media-hub-sf-group">
-                    <label class="k-media-hub-sf-label-small">Size (KB)</label>
-                    <div class="k-media-hub-sf-range">
-                      <input type="number" v-model="smartFilter.minSize" min="0" class="k-media-hub-input k-media-hub-sf-input" placeholder="Min" @input="onSmartFilterChange" />
-                      <span class="k-media-hub-sf-dash">–</span>
-                      <input type="number" v-model="smartFilter.maxSize" min="0" class="k-media-hub-input k-media-hub-sf-input" placeholder="Max" @input="onSmartFilterChange" />
-                    </div>
-                  </div>
-
-                  <button v-if="activeSmartFilterCount" type="button" class="k-media-hub-btn k-media-hub-sf-clear" @click="clearSmartFilter">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                    Clear {{ activeSmartFilterCount }} filter{{ activeSmartFilterCount > 1 ? 's' : '' }}
+              <!-- Checks: files that need attention -->
+              <div class="k-media-hub-sidebar-section">
+                <div class="k-media-hub-sidebar-label">{{ mt('check') }}</div>
+                <div class="k-media-hub-tag-list">
+                  <button
+                    type="button"
+                    :class="['k-media-hub-nav', 'k-media-hub-tag-btn', { active: activeCheck === 'unused' }]"
+                    :aria-pressed="activeCheck === 'unused' ? 'true' : 'false'"
+                    @click="setCheck('unused')"
+                  >
+                    <span class="k-media-hub-folder-name">{{ mt('unused') }}</span>
+                    <span v-if="checks.unused !== null" class="k-media-hub-folder-count">{{ checks.unused }}</span>
                   </button>
+                  <button
+                    type="button"
+                    :class="['k-media-hub-nav', 'k-media-hub-tag-btn', { active: activeCheck === 'missing-alt', 'k-media-hub-tag-btn--alert': checks.missingAlt > 0 }]"
+                    :aria-pressed="activeCheck === 'missing-alt' ? 'true' : 'false'"
+                    @click="setCheck('missing-alt')"
+                  >
+                    <span class="k-media-hub-folder-name">{{ mt('missingalt') }}</span>
+                    <span v-if="checks.missingAlt !== null" class="k-media-hub-folder-count">{{ checks.missingAlt }}</span>
+                  </button>
+                  <button
+                    v-if="isPro"
+                    type="button"
+                    :class="['k-media-hub-nav', 'k-media-hub-tag-btn', { active: showDuplicates }]"
+                    :aria-pressed="showDuplicates ? 'true' : 'false'"
+                    @click="setCheck('duplicates')"
+                  >
+                    <span class="k-media-hub-folder-name">{{ mt('duplicates') }}</span>
+                    <span v-if="checks.duplicates !== null" class="k-media-hub-folder-count">{{ checks.duplicates }}</span>
+                  </button>
+                  <a v-else :href="panelUrl + '/media-hub/license'" class="k-media-hub-nav k-media-hub-tag-btn" :title="mt('pro.duplicates')">
+                    <span class="k-media-hub-folder-name">{{ mt('duplicates') }}</span>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                  </a>
                 </div>
               </div>
-              <div v-if="!isPro" class="k-media-hub-sidebar-section">
-                <div class="k-media-hub-sidebar-label">Smart Filters</div>
-                <k-media-hub-upgrade feature="Smart Filters" :compact="true" />
-              </div>
+
+              <a
+                :href="panelUrl + '/media-hub/license'"
+                :class="['k-media-hub-license-badge', isPro ? 'k-media-hub-license-badge--pro' : 'k-media-hub-license-badge--free']"
+                :title="mt('license.title')"
+              >
+                <svg v-if="isPro" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+                <svg v-else width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                {{ isPro ? 'Pro' : mt('free') }}
+              </a>
             </nav>
 
             <!-- Main content -->
+            <div
+              :class="['k-media-hub-main', { 'has-detail': activeFile }]"
+              @dragenter="onFilesDragEnter"
+              @dragleave="onFilesDragLeave"
+              @drop="onFilesDrop"
+            >
+
+              <!-- One line of fixed height, so the files never move: where we are,
+                   what is selected, or how far the upload is -->
+              <div v-if="!showDuplicates" class="k-media-hub-head">
+                <div v-if="uploading" class="k-media-hub-head-upload" role="status">
+                  <div class="k-media-hub-upload-spinner"></div>
+                  <span>{{ mt('upload.progress', { current: uploadCurrent, total: uploadTotal }) }}</span>
+                  <div class="k-media-hub-upload-bar-wrap">
+                    <div class="k-media-hub-upload-bar" :style="{ width: Math.round((uploadCurrent - 1) / uploadTotal * 100) + '%' }"></div>
+                  </div>
+                </div>
+
+                <div v-else-if="selection.length" class="k-media-hub-bulk-bar">
+                  <input
+                    type="checkbox"
+                    class="k-media-hub-checkbox"
+                    :checked="isAllSelected"
+                    :indeterminate.prop="!isAllSelected"
+                    :title="mt('select.all')"
+                    :aria-label="mt('select.all')"
+                    @change="toggleSelectAll"
+                  />
+                  <span class="k-media-hub-bulk-count" role="status">{{ mt('selected.count', { count: selection.length }) }}</span>
+                  <button v-if="isAdmin" type="button" :class="{ active: bulkAction === 'move' }" :disabled="bulkBusy" @click="setBulkAction('move')">{{ mt('move') }}</button>
+                  <button type="button" @click="downloadSelected">{{ mt('download') }}</button>
+                  <button v-if="isAdmin" type="button" :class="{ active: bulkAction === 'rename' }" :disabled="bulkBusy" @click="setBulkAction('rename')">{{ mt('rename') }}</button>
+                  <button v-if="canDelete" type="button" :disabled="deleteBusy || bulkBusy" @click="doBulkDelete">{{ mt('delete') }}</button>
+                  <button type="button" class="k-media-hub-bulk-clear" @click="deselectAll">{{ mt('selected.clear') }}</button>
+                </div>
+
+                <div v-else class="k-media-hub-where">
+                  <strong v-if="checkTitle">{{ checkTitle }}</strong>
+                  <strong v-else-if="!breadcrumbs.length">{{ mt('allfiles') }}</strong>
+                  <span v-for="(crumb, i) in breadcrumbs" :key="crumb.path">
+                    <strong v-if="i === breadcrumbs.length - 1">{{ crumb.title }}</strong>
+                    <template v-else><button type="button" @click="selectFolder(crumb.path)">{{ crumb.title }}</button> /</template>
+                  </span>
+                  <span v-if="!loading" class="k-media-hub-where-count">{{ fileCountText }}</span>
+                </div>
+
+                <!-- Forms of the selection bar, over the files -->
+                <form v-if="selection.length && bulkAction === 'move'" class="k-media-hub-bulk-panel" @submit.prevent="doBulkMove">
+                  <label for="k-media-hub-bulk-target">{{ mt('bulk.move', { count: selection.length }) }}</label>
+                  <select id="k-media-hub-bulk-target" v-model="bulkMove.targetFolder" class="k-media-hub-input k-media-hub-select">
+                    <option v-for="f in allFolderPaths" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                  <div class="k-media-hub-bulk-form-actions">
+                    <button type="submit" class="k-media-hub-btn k-media-hub-btn--primary" :disabled="bulkBusy">{{ mt('move') }}</button>
+                    <button type="button" class="k-media-hub-btn" @click="bulkAction = ''">{{ mt('cancel') }}</button>
+                  </div>
+                </form>
+                <form v-if="selection.length && bulkAction === 'rename'" class="k-media-hub-bulk-panel" @submit.prevent="doBulkRename">
+                  <label for="k-media-hub-bulk-pattern">{{ mt('bulk.rename', { count: selection.length }) }}</label>
+                  <div class="k-media-hub-bulk-rename-row">
+                    <input id="k-media-hub-bulk-pattern" v-model="bulkRename.pattern" type="text" class="k-media-hub-input" :placeholder="mt('bulk.rename.default')" />
+                    <span>{{ mt('bulk.rename.start') }}</span>
+                    <input v-model.number="bulkRename.startAt" type="number" min="1" class="k-media-hub-input" :aria-label="mt('bulk.rename.start')" />
+                  </div>
+                  <small>{{ mt('bulk.rename.hint') }}</small>
+                  <div class="k-media-hub-bulk-form-actions">
+                    <button type="submit" class="k-media-hub-btn k-media-hub-btn--primary" :disabled="bulkBusy">{{ mt('rename') }}</button>
+                    <button type="button" class="k-media-hub-btn" @click="bulkAction = ''">{{ mt('cancel') }}</button>
+                  </div>
+                </form>
+              </div>
+
+              <button v-if="!showDuplicates" type="button" class="k-media-hub-dropzone" :disabled="uploading" @click="triggerUpload">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
+                {{ mt('files.drop') }}
+              </button>
+
+              <div v-if="dragDepth" class="k-media-hub-drop-overlay">{{ mt('picker.drop', { name: uploadTargetTitle }) }}</div>
+
             <div class="k-media-hub-content">
 
-              <!-- Duplicates view (replaces grid when active) -->
+              <!-- Duplicates view (replaces the files when active) -->
               <k-media-hub-duplicates
                 v-if="showDuplicates"
+                :key="currentLanguage"
                 :api-url="apiUrl"
-                @changed="loadFiles(); loadFolders(); loadTags(); statsRefreshKey++"
+                @changed="loadFolders(); statsRefreshKey++"
               />
 
               <template v-if="!showDuplicates">
-
-              <!-- Search + type filter -->
-              <div v-if="showSearch" class="k-media-hub-filters">
-                <input
-                  v-model="searchQuery"
-                  type="text"
-                  placeholder="Search by filename, title, alt text…"
-                  class="k-media-hub-input k-media-hub-search-input"
-                  @input="onSearchInput"
-                />
-                <k-media-hub-type-filter :active="activeType" @change="setType" />
-              </div>
-              <div v-else class="k-media-hub-type-bar">
-                <k-media-hub-type-filter :active="activeType" @change="setType" />
-              </div>
-
-              <!-- Active tag indicator -->
-              <div v-if="activeTag" class="k-media-hub-active-tag-bar">
-                <span class="k-media-hub-active-tag">
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
-                  {{ activeTag }}
-                  <button type="button" class="k-media-hub-tag-clear" @click="setTag(activeTag)" title="Clear tag filter">×</button>
-                </span>
-              </div>
-
-              <!-- Bulk selection toolbar -->
-              <div v-if="selectionMode" class="k-media-hub-bulk-bar">
-                <div class="k-media-hub-bulk-info">
-                  <label class="k-media-hub-bulk-check-all" title="Select all">
-                    <input type="checkbox" :checked="isAllSelected" @change="isAllSelected ? deselectAll() : selectAll()" />
-                  </label>
-                  <span class="k-media-hub-bulk-count">
-                    {{ selectedFiles.length ? selectedFiles.length + ' selected' : 'None selected' }}
-                  </span>
-                  <button v-if="selectedFiles.length" type="button" class="k-media-hub-bulk-clear" @click="deselectAll">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-                  </button>
-                </div>
-                <div v-if="selectedFiles.length" class="k-media-hub-bulk-actions">
-                  <button v-if="canDelete" type="button" class="k-media-hub-btn k-media-hub-btn--danger-outline" @click="doBulkDelete">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4h6v2"/></svg>
-                    Delete
-                  </button>
-                  <button v-if="isAdmin" type="button" :class="['k-media-hub-btn', { 'k-media-hub-btn--active': bulkAction === 'move' }]" @click="setBulkAction('move')">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
-                    Move
-                  </button>
-                  <button v-if="isAdmin" type="button" :class="['k-media-hub-btn', { 'k-media-hub-btn--active': bulkAction === 'rename' }]" @click="setBulkAction('rename')">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                    Rename
-                  </button>
-                  <button v-if="isAdmin" type="button" :class="['k-media-hub-btn', { 'k-media-hub-btn--active': bulkAction === 'tag' }]" @click="setBulkAction('tag')">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
-                    Tag
-                  </button>
-                </div>
-              </div>
-
-              <!-- Bulk action panels -->
-              <div v-if="selectionMode && selectedFiles.length && bulkAction" class="k-media-hub-bulk-panel">
-
-                <!-- Move panel -->
-                <div v-if="bulkAction === 'move'" class="k-media-hub-bulk-form">
-                  <label class="k-media-hub-bulk-form-label">Move {{ selectedFiles.length }} file(s) to:</label>
-                  <select v-model="bulkMove.targetFolder" class="k-media-hub-input k-media-hub-bulk-select">
-                    <option v-for="f in allFolderPaths" :key="f.path" :value="f.path">{{ f.label }}</option>
-                  </select>
-                  <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click="doBulkMove">Move</button>
-                  <button type="button" class="k-media-hub-btn" @click="bulkAction = ''">Cancel</button>
-                </div>
-
-                <!-- Rename panel -->
-                <div v-if="bulkAction === 'rename'" class="k-media-hub-bulk-form">
-                  <label class="k-media-hub-bulk-form-label">Rename {{ selectedFiles.length }} file(s) with pattern:</label>
-                  <div class="k-media-hub-bulk-rename-row">
-                    <input
-                      v-model="bulkRename.pattern"
-                      type="text"
-                      class="k-media-hub-input"
-                      placeholder="photo-{n}"
-                      style="flex:1"
-                    />
-                    <span class="k-media-hub-bulk-rename-sep">starting at</span>
-                    <input
-                      v-model.number="bulkRename.startAt"
-                      type="number"
-                      min="1"
-                      class="k-media-hub-input"
-                      style="width:64px"
-                    />
-                  </div>
-                  <small class="k-media-hub-bulk-hint">Use <code>{n}</code> for the counter. Extension is kept automatically.</small>
-                  <div class="k-media-hub-bulk-form-actions">
-                    <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click="doBulkRename">Rename</button>
-                    <button type="button" class="k-media-hub-btn" @click="bulkAction = ''">Cancel</button>
-                  </div>
-                </div>
-
-                <!-- Tag panel -->
-                <div v-if="bulkAction === 'tag'" class="k-media-hub-bulk-form">
-                  <label class="k-media-hub-bulk-form-label">Tag {{ selectedFiles.length }} file(s):</label>
-                  <div class="k-media-hub-type-filter k-media-hub-bulk-tag-btns">
-                    <button type="button" :class="['k-media-hub-type-btn', { active: bulkTag.action === 'add' }]"    @click="bulkTag.action = 'add'">Add tags</button>
-                    <button type="button" :class="['k-media-hub-type-btn', { active: bulkTag.action === 'remove' }]" @click="bulkTag.action = 'remove'">Remove tags</button>
-                    <button type="button" :class="['k-media-hub-type-btn', { active: bulkTag.action === 'set' }]"    @click="bulkTag.action = 'set'">Replace all</button>
-                  </div>
-                  <input
-                    v-model="bulkTag.tagInput"
-                    type="text"
-                    class="k-media-hub-input"
-                    placeholder="tag1, tag2, tag3  (comma separated)"
-                    list="k-media-hub-bulk-tag-suggestions"
-                  />
-                  <datalist id="k-media-hub-bulk-tag-suggestions">
-                    <option v-for="t in allTagNames" :key="t" :value="t" />
-                  </datalist>
-                  <div class="k-media-hub-bulk-form-actions">
-                    <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click="doBulkTag">Apply</button>
-                    <button type="button" class="k-media-hub-btn" @click="bulkAction = ''">Cancel</button>
-                  </div>
-                </div>
-
-              </div>
-
-              <!-- Drop zone / upload progress -->
-              <div
-                ref="dropzone"
-                :class="['k-media-hub-dropzone', { 'is-uploading': uploading }]"
-                @drop="onDrop"
-                @dragover="onDragOver"
-                @dragleave="onDragLeave"
-                @click="!uploading && triggerUpload()"
-              >
-                <template v-if="uploading">
-                  <div class="k-media-hub-upload-progress">
-                    <div class="k-media-hub-upload-spinner"></div>
-                    <div class="k-media-hub-upload-label">
-                      Uploading &amp; optimizing {{ uploadCurrent }} of {{ uploadTotal }}…
-                    </div>
-                    <div class="k-media-hub-upload-bar-wrap">
-                      <div
-                        class="k-media-hub-upload-bar"
-                        :style="{ width: Math.round((uploadCurrent - 1) / uploadTotal * 100) + '%' }"
-                      ></div>
-                    </div>
-                  </div>
-                </template>
-                <template v-else>
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
-                  Drop files here or click to upload
-                </template>
-              </div>
 
               <!-- Loading -->
               <div v-if="loading" class="k-media-hub-loading">
                 <div class="k-media-hub-spinner"></div>
               </div>
 
-              <!-- File grid -->
-              <div v-else-if="files.length" class="k-media-hub-grid">
+              <!-- Files -->
+              <k-media-hub-file-list
+                v-else-if="files.length && viewMode === 'list'"
+                :files="files"
+                :sort="sort"
+                :selectable="isPro"
+                :selected="selectedFiles"
+                :all-selected="isAllSelected"
+                :open-uuid="activeFile ? activeFile.uuid : ''"
+                @open="openFile"
+                @select="toggleSelect"
+                @select-all="toggleSelectAll"
+                @sort="sortByColumn"
+              />
+              <div v-else-if="files.length" :class="['k-media-hub-grid', { 'has-selection': selection.length }]">
                 <k-media-hub-file-card
                   v-for="file in files"
                   :key="file.id"
                   :file="file"
-                  :selection-mode="selectionMode"
-                  :selected="isFileSelected(file)"
+                  :selectable="isPro"
+                  :selected="selectedFiles.includes(file.uuid)"
+                  :open="!!activeFile && activeFile.uuid === file.uuid"
                   @click="openFile(file)"
                   @select="toggleSelect(file)"
-                  @delete="quickDeleteFile(file)"
                 />
               </div>
 
@@ -1197,169 +1874,351 @@ window.panel.plugin('kirbycode/media-hub', {
                 <div class="k-media-hub-empty-icon-wrap">
                   <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
                 </div>
-                <p>No files here yet.</p>
-                <p class="k-media-hub-empty-subtitle">Drop files above or click Upload to get started.</p>
+                <p>{{ emptyText }}</p>
+                <p v-if="!activeCheck && !searchQuery && !activeType" class="k-media-hub-empty-subtitle">{{ mt('picker.empty.hint') }}</p>
               </div>
 
-              <!-- Pagination -->
-              <div v-if="pagination.total > pagination.limit" class="k-media-hub-pagination">
-                <button
-                  class="k-media-hub-btn"
-                  :disabled="pagination.page <= 1"
-                  @click="onPaginate(pagination.page - 1)"
-                >← Prev</button>
-                <span>Page {{ pagination.page }} of {{ Math.ceil(pagination.total / pagination.limit) }}</span>
-                <button
-                  class="k-media-hub-btn"
-                  :disabled="pagination.page >= Math.ceil(pagination.total / pagination.limit)"
-                  @click="onPaginate(pagination.page + 1)"
-                >Next →</button>
+              <!-- Load more -->
+              <div v-if="!loading && files.length && files.length < pagination.total" class="k-media-hub-more">
+                <button type="button" class="k-media-hub-link" :disabled="loadingMore" @click="loadMore">
+                  <span v-if="loadingMore" class="k-media-hub-upload-spinner" aria-hidden="true"></span>
+                  {{ mt('files.more') }} ↓
+                </button>
+                <span>{{ mt('files.shown', { shown: files.length, total: pagination.total }) }}</span>
               </div>
 
               </template>
 
             </div>
-          </div>
+            </div>
 
-          <!-- File detail side panel -->
-          <k-media-hub-file-detail
-            v-if="activeFile"
-            :file="activeFile"
-            :api-url="apiUrl"
-            :all-tags="allTagNames"
-            :is-pro="isPro"
-            @close="closeDetail"
-            @updated="onFileUpdated"
-            @deleted="onFileDeleted"
-            @optimized="onFileOptimized"
-            @replaced="onFileReplaced"
-            @renamed="onFileRenamed"
-          />
+            <!-- File detail side panel: lies over the grid, so the tiles don't move -->
+            <k-media-hub-file-detail
+              v-if="activeFile"
+              ref="detail"
+              :file="activeFile"
+              :api-url="apiUrl"
+              :is-pro="isPro"
+              :is-admin="isAdmin"
+              :folders="allFolderPaths"
+              :position="activeIndex + 1"
+              :total="pagination.total"
+              :has-next="hasNext"
+              @close="closeDetail"
+              @step="stepFile"
+              @updated="onFileUpdated"
+              @deleted="onFileDeleted"
+              @optimized="onFileOptimized"
+              @replaced="onFileReplaced"
+              @renamed="onFileRenamed"
+              @moved="onFileMoved"
+            />
+          </div>
 
         </div>
         </k-panel-inside>
       `,
     },
 
-    // ── Stats bar ──────────────────────────────────────────────────────────
-    'k-media-hub-stats': {
+    // ── Video: a frame with the duration, or a player ──────────────────────
+    // The browser reads both from the file, the server needs no video tools.
+    // Only a small part is loaded, and only once the video comes into view.
+    // The slot is shown until then, and if the browser can't play the file.
+    'k-media-hub-video': {
       props: {
-        apiUrl: { type: String, required: true },
+        src:      { type: String,  required: true },
+        controls: { type: Boolean, default: false },
+        badge:    { type: Boolean, default: false }, // duration on the frame
       },
+      emits: ['info'],
+
       data() {
-        return { stats: null, loading: false, unusedCount: null, unusedLoading: false };
+        return { visible: this.controls, ready: false, failed: false, frameAt: 0, duration: '' };
       },
-      async created() {
-        this.loading = true;
-        try {
-          this.stats = await this.$panel.api.get('media-hub/stats');
-        } catch (e) {
-          // Non-critical; silently ignore
-        } finally {
-          this.loading = false;
+
+      mounted() {
+        if (this.visible) return;
+        this.observer = new IntersectionObserver(entries => {
+          if (!entries.some(e => e.isIntersecting)) return;
+          this.observer.disconnect();
+          this.visible = true;
+        });
+        this.observer.observe(this.$el);
+      },
+
+      beforeUnmount() {
+        if (this.observer) this.observer.disconnect();
+        // Stops a running download
+        const video = this.$refs.video;
+        if (video) {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
         }
       },
+
       methods: {
-        async checkUnused() {
-          this.unusedLoading = true;
-          try {
-            const res = await this.$panel.api.get('media-hub/stats/unused');
-            this.unusedCount = res.unused;
-          } catch (e) {
-            // Non-critical
-          } finally {
-            this.unusedLoading = false;
+        onMetadata(e) {
+          const video = e.target;
+          if (!video.videoWidth) { // sound only
+            this.failed = !this.controls;
+            this.ready  = this.controls;
+            return;
           }
+          const seconds = isFinite(video.duration) ? video.duration : 0;
+          this.duration = mediaHubDuration(seconds);
+          this.$emit('info', { duration: this.duration, width: video.videoWidth, height: video.videoHeight });
+          // The very first frame is often black
+          this.frameAt = Math.min(1, seconds / 10);
+          if (this.frameAt) video.currentTime = this.frameAt;
+        },
+
+        // The frame is there: directly, or after jumping to it
+        onFrame(e) {
+          if (!e.target.seeking) this.ready = true;
+        },
+
+        // The player starts at the beginning, not at the frame shown before
+        onPlay(e) {
+          if (this.frameAt && Math.abs(e.target.currentTime - this.frameAt) < 0.05) e.target.currentTime = 0;
+          this.frameAt = 0;
         },
       },
+
       template: `
-        <div class="k-media-hub-stats" v-if="stats">
-          <div class="k-media-hub-stat">
-            <span class="k-media-hub-stat-value">{{ stats.total }}</span>
-            <span class="k-media-hub-stat-label">Total Files</span>
-          </div>
-          <div class="k-media-hub-stat">
-            <span class="k-media-hub-stat-value">
-              <template v-if="unusedCount !== null">{{ unusedCount }}</template>
-              <button v-else type="button" class="k-media-hub-btn k-media-hub-btn--sm" :disabled="unusedLoading" @click="checkUnused" style="font-size:11px;padding:2px 8px">{{ unusedLoading ? '…' : 'Check' }}</button>
-            </span>
-            <span class="k-media-hub-stat-label">Unused</span>
-          </div>
-          <div class="k-media-hub-stat">
-            <span class="k-media-hub-stat-value">{{ stats.folders }}</span>
-            <span class="k-media-hub-stat-label">Folders</span>
-          </div>
-          <div class="k-media-hub-stat" v-for="(count, type) in stats.byType" :key="type">
-            <span class="k-media-hub-stat-value">{{ count }}</span>
-            <span class="k-media-hub-stat-label">{{ type.charAt(0).toUpperCase() + type.slice(1) + 's' }}</span>
-          </div>
-        </div>
+        <span :class="['k-media-hub-video', { 'is-ready': ready, 'is-player': controls }]">
+          <video
+            v-if="visible && !failed"
+            ref="video"
+            :src="src"
+            :controls="controls"
+            :muted="!controls"
+            :tabindex="controls ? null : -1"
+            preload="metadata"
+            playsinline
+            @loadedmetadata="onMetadata"
+            @loadeddata="onFrame"
+            @seeked="onFrame"
+            @play="onPlay"
+            @error="failed = true"
+          ></video>
+          <span v-if="!ready || failed" class="k-media-hub-video-icon"><slot /></span>
+          <span v-if="badge && ready" class="k-media-hub-video-badge">
+            <svg width="8" height="8" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="5 2 22 12 5 22"/></svg>
+            {{ duration }}
+          </span>
+        </span>
+      `,
+    },
+
+    // ── Document: a picture of its first page ──────────────────────────────
+    // Drawn by the browser once it comes into view, the server needs no tools.
+    // The slot is shown until then, and for files without a preview.
+    'k-media-hub-document': {
+      props: {
+        file: { type: Object,  required: true },
+        full: { type: Boolean, default: false }, // the whole page, not just its top
+      },
+
+      data() {
+        return { image: '' };
+      },
+
+      mounted() {
+        if (!this.file.url || !MEDIA_HUB_PREVIEWS.test(this.file.filename || '')) return;
+        this.observer = new IntersectionObserver(entries => {
+          if (!entries.some(e => e.isIntersecting)) return;
+          this.observer.disconnect();
+          mediaHubPreview(this.file.url, this.file.filename).then(image => { this.image = image; }, () => {});
+        });
+        this.observer.observe(this.$el);
+      },
+
+      beforeUnmount() {
+        if (this.observer) this.observer.disconnect();
+      },
+
+      template: `
+        <span :class="['k-media-hub-document', { 'is-ready': image, 'is-full': full }]">
+          <img v-if="image" :src="image" alt="" @error="image = ''" />
+          <slot v-else />
+        </span>
       `,
     },
 
     // ── File card in the grid ──────────────────────────────────────────────
     'k-media-hub-file-card': {
+      mixins: [mediaHubTexts],
       props: {
-        file:          { type: Object,  required: true },
-        selectionMode: { type: Boolean, default: false },
-        selected:      { type: Boolean, default: false },
+        file:       { type: Object,  required: true },
+        selectable: { type: Boolean, default: false },
+        selected:   { type: Boolean, default: false },
+        open:       { type: Boolean, default: false }, // shown in the detail panel
       },
-      emits: ['click', 'select', 'delete'],
-      methods: {
-        iconFor(type) {
-          const m = {
-            image: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
-            document: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
-            video: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`,
-            audio: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
-          };
-          return m[type] || m.document;
+      emits: ['click', 'select'],
+      computed: {
+        title() {
+          return mediaHubTitle(this.file);
         },
+      },
+      methods: {
+        iconFor: mediaHubIcon,
       },
       template: `
         <div
-          :class="['k-media-hub-file-card', 'k-media-hub-file-card--' + file.type, { 'is-selected': selected, 'is-selection-mode': selectionMode }]"
-          @click="selectionMode ? $emit('select', file) : $emit('click', file)"
+          :class="['k-media-hub-file-card', { 'is-selected': selected, 'is-open': open }]"
+          @click="$emit('click', file)"
         >
-          <div class="k-media-hub-card-checkbox" v-if="selectionMode || selected" @click.stop="$emit('select', file)">
-            <svg v-if="selected" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="2" y="2" width="20" height="20" rx="4" fill="var(--color-focus,#2563eb)"/><polyline points="6 12 10 16 18 8" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/></svg>
-            <svg v-else width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="4"/></svg>
-          </div>
+          <input
+            v-if="selectable"
+            type="checkbox"
+            class="k-media-hub-checkbox"
+            :checked="selected"
+            :aria-label="mt('select.file', { name: title })"
+            @click.stop
+            @change="$emit('select', file)"
+          />
           <div class="k-media-hub-file-preview">
-            <img v-if="file.thumb" :src="file.thumb" :alt="file.alt || file.filename" :style="{ objectPosition: file.focus || null }" loading="lazy" />
-            <span v-else class="k-media-hub-file-icon" v-html="iconFor(file.type)"></span>
-            <span v-if="file.aigenerated" class="k-media-hub-ai-badge" title="AI-generated">AI</span>
+            <img v-if="file.thumb" :src="file.thumb" :alt="file.alt || title" loading="lazy" />
+            <k-media-hub-video v-else-if="file.type === 'video'" :key="file.url" :src="file.url" badge>
+              <span class="k-media-hub-file-icon" v-html="iconFor(file.type)"></span>
+            </k-media-hub-video>
+            <k-media-hub-document v-else :key="'doc:' + file.url" :file="file">
+              <span class="k-media-hub-file-icon" v-html="iconFor(file.type)"></span>
+            </k-media-hub-document>
+            <span v-if="file.altMissing" class="k-media-hub-noalt-badge">{{ mt('missingalt.badge') }}</span>
+            <span v-if="file.aigenerated" class="k-media-hub-ai-badge" :title="mt('files.ai')">{{ mt('files.ai.badge') }}</span>
           </div>
           <div class="k-media-hub-file-info">
-            <span class="k-media-hub-file-name" :title="file.filename">{{ file.filename }}</span>
-            <span class="k-media-hub-file-meta">{{ file.niceSize }} &middot; {{ (file.extension || '').toUpperCase() }}</span>
+            <span class="k-media-hub-file-name" :title="file.filename">{{ title }}</span>
+            <span class="k-media-hub-file-meta">{{ (file.extension || '').toUpperCase() }} &middot; {{ file.niceSize }}</span>
           </div>
-          <button
-            v-if="!selectionMode"
-            class="k-media-hub-card-delete"
-            @click.stop="$emit('delete', file.id)"
-            title="Delete file"
-          >×</button>
         </div>
+      `,
+    },
+
+    // ── The files as a table ───────────────────────────────────────────────
+    // Dimensions and usage are undefined for a moment after switching to it
+    'k-media-hub-file-list': {
+      mixins: [mediaHubTexts],
+      props: {
+        files:       { type: Array,   required: true },
+        sort:        { type: Object,  required: true },    // { by, dir }
+        selectable:  { type: Boolean, default: false },
+        selected:    { type: Array,   default: () => [] }, // UUIDs
+        allSelected: { type: Boolean, default: false },
+        openUuid:    { type: String,  default: '' },       // shown in the detail panel
+      },
+      emits: ['open', 'select', 'select-all', 'sort'],
+      computed: {
+        columns() {
+          return [
+            { by: 'name',       label: this.mt('list.name') },
+            { by: 'type',       label: this.mt('file.type') },
+            { by: 'size',       label: this.mt('file.size') },
+            { by: 'dimensions', label: this.mt('file.dimensions') },
+            { by: 'alt',        label: this.mt('meta.alt') },
+            { by: 'usage',      label: this.mt('list.usage') },
+          ];
+        },
+      },
+      methods: {
+        iconFor: mediaHubIcon,
+        title:   mediaHubTitle,
+
+        ariaSort(by) {
+          if (this.sort.by !== by) return null;
+          return this.sort.dir === 'asc' ? 'ascending' : 'descending';
+        },
+      },
+      template: `
+        <table class="k-media-hub-list">
+          <thead>
+            <tr>
+              <th v-if="selectable" class="is-check">
+                <input
+                  type="checkbox"
+                  class="k-media-hub-checkbox"
+                  :checked="allSelected"
+                  :indeterminate.prop="!allSelected && selected.length > 0"
+                  :title="mt('select.all')"
+                  :aria-label="mt('select.all')"
+                  @change="$emit('select-all')"
+                />
+              </th>
+              <th class="is-thumb"></th>
+              <th v-for="c in columns" :key="c.by" :class="'is-' + c.by" :aria-sort="ariaSort(c.by)">
+                <button type="button" @click="$emit('sort', c.by)">{{ c.label }}<span aria-hidden="true">{{ sort.by !== c.by ? '' : sort.dir === 'asc' ? '▲' : '▼' }}</span></button>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="file in files"
+              :key="file.uuid"
+              :class="['k-media-hub-file-row', { 'is-selected': selected.includes(file.uuid), 'is-open': openUuid === file.uuid }]"
+              @click="$emit('open', file)"
+            >
+              <td v-if="selectable" class="is-check" @click.stop>
+                <input
+                  type="checkbox"
+                  class="k-media-hub-checkbox"
+                  :checked="selected.includes(file.uuid)"
+                  :aria-label="mt('select.file', { name: title(file) })"
+                  @change="$emit('select', file)"
+                />
+              </td>
+              <td class="is-thumb">
+                <span class="k-media-hub-file-preview">
+                  <img v-if="file.thumb" :src="file.thumb" alt="" loading="lazy" />
+                  <k-media-hub-video v-else-if="file.type === 'video'" :key="file.url" :src="file.url">
+                    <span class="k-media-hub-file-icon" v-html="iconFor(file.type)"></span>
+                  </k-media-hub-video>
+                  <k-media-hub-document v-else :key="'doc:' + file.url" :file="file">
+                    <span class="k-media-hub-file-icon" v-html="iconFor(file.type)"></span>
+                  </k-media-hub-document>
+                </span>
+              </td>
+              <td class="is-name">
+                <button type="button" :title="title(file)" @click.stop="$emit('open', file)">{{ title(file) }}</button>
+                <small :title="file.filename">{{ file.filename }}</small>
+              </td>
+              <td class="is-type">{{ (file.extension || '').toUpperCase() }}</td>
+              <td class="is-size">{{ file.niceSize }}</td>
+              <td class="is-dimensions">{{ file.width && file.height ? file.width + ' × ' + file.height : '–' }}</td>
+              <td class="is-alt">
+                <span v-if="file.type !== 'image'">–</span>
+                <span v-else-if="file.altMissing" class="k-media-hub-list-missing">{{ mt('list.alt.missing') }}</span>
+                <span v-else class="k-media-hub-list-ok" :title="file.alt">✓ {{ mt('list.alt.ok') }}</span>
+              </td>
+              <td class="is-usage">
+                <template v-if="file.usageCount > 0">{{ mtn('list.pages', file.usageCount) }}</template>
+                <span v-else-if="file.usageCount === 0" class="k-media-hub-list-unused">{{ mt('unused') }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       `,
     },
 
     // ── Type filter tabs ───────────────────────────────────────────────────
     'k-media-hub-type-filter': {
+      mixins: [mediaHubTexts],
       props: {
-        active: { type: String, default: '' },
+        active: { type: String,  default: '' },
+        audio:  { type: Boolean, default: false }, // there are audio files
       },
       emits: ['change'],
-      data() {
-        return {
-          types: [
-            { value: '',         label: 'All'       },
-            { value: 'image',    label: 'Images'    },
-            { value: 'document', label: 'Documents' },
-            { value: 'video',    label: 'Videos'    },
-            { value: 'audio',    label: 'Audio'     },
-          ],
-        };
+      computed: {
+        types() {
+          return [
+            { value: '',         label: 'type.all' },
+            { value: 'image',    label: 'type.image' },
+            { value: 'video',    label: 'type.video' },
+            { value: 'document', label: 'type.document' },
+            { value: 'audio',    label: 'type.audio' },
+          ].filter(t => t.value !== 'audio' || this.audio || this.active === 'audio');
+        },
       },
       template: `
         <div class="k-media-hub-type-filter">
@@ -1367,8 +2226,10 @@ window.panel.plugin('kirbycode/media-hub', {
             v-for="t in types"
             :key="t.value"
             :class="['k-media-hub-type-btn', { active: active === t.value }]"
+            type="button"
+            :aria-pressed="active === t.value ? 'true' : 'false'"
             @click="$emit('change', t.value)"
-          >{{ t.label }}</button>
+          >{{ mt(t.label) }}</button>
         </div>
       `,
     },
@@ -1378,6 +2239,7 @@ window.panel.plugin('kirbycode/media-hub', {
     // Writes Kirby's own `focus` field ("X% Y%"), so $file->crop() and the
     // native file view use the same point.
     'k-media-hub-focus': {
+      mixins: [mediaHubTexts],
       props: {
         file:     { type: Object,  required: true },
         src:      { type: String,  required: true },
@@ -1399,9 +2261,6 @@ window.panel.plugin('kirbycode/media-hub', {
       },
 
       computed: {
-        encodedId() {
-          return encodeURIComponent(this.file.id).replace(/%2F/g, '+');
-        },
         fileKey() {
           return this.file.uuid || this.file.id;
         },
@@ -1430,24 +2289,17 @@ window.panel.plugin('kirbycode/media-hub', {
         },
 
         reset() {
-          this.save(this.original, this.original ? 'Focus point reset' : 'Focus point removed');
+          this.save(this.original, this.mt(this.original ? 'focus.restored' : 'focus.removed'));
         },
 
         async save(focus, message = null) {
           this.saving = true;
           try {
-            const res = await this.$panel.api.patch(
-              'media-hub/files/' + this.encodedId + '/update',
-              { focus }
-            );
-            if (res && res.status === 'error') {
-              this.$panel.notification.error(res.message || 'Could not save focus point');
-              return;
-            }
-            this.$panel.notification.success(message || (focus ? 'Focus point set' : 'Focus point removed'));
+            await mediaHubUpdateFile(this.$panel.api, this.file.uuid, { focus });
+            this.done(message || this.mt(focus ? 'focus.set' : 'focus.removed'));
             this.$emit('saved', { ...this.file, focus });
           } catch (e) {
-            this.$panel.notification.error('Could not save focus point: ' + (e.message || e));
+            this.fail('error.focus', e);
           } finally {
             this.saving = false;
           }
@@ -1457,7 +2309,7 @@ window.panel.plugin('kirbycode/media-hub', {
       template: `
         <div class="k-media-hub-focus">
           <div
-            :class="['k-media-hub-focus-frame', { 'is-editable': canFocus && !readonly, 'is-saving': saving }]"
+            :class="['k-media-hub-focus-frame', { 'is-vector': !canFocus, 'is-editable': canFocus && !readonly, 'is-saving': saving }]"
             @click="onClick"
           >
             <img :src="src" :alt="file.alt" draggable="false" />
@@ -1468,25 +2320,25 @@ window.panel.plugin('kirbycode/media-hub', {
             ></span>
           </div>
           <div v-if="canFocus" class="k-media-hub-focus-bar">
-            <span v-if="point">Focus: {{ file.focus }}</span>
-            <span v-else-if="!readonly">Click the image to set the focus point</span>
-            <span v-else>No focus point</span>
+            <span v-if="point">{{ mt('focus.value', { value: file.focus }) }}</span>
+            <span v-else-if="!readonly">{{ mt('focus.hint') }}</span>
+            <span v-else>{{ mt('focus.none') }}</span>
             <span v-if="!readonly && (changed || point)" class="k-media-hub-focus-actions">
               <button
                 v-if="changed"
                 type="button"
                 class="k-media-hub-focus-reset"
                 :disabled="saving"
-                :title="original ? 'Back to ' + original : 'Back to no focus point'"
+                :title="original ? mt('focus.reset.to', { value: original }) : mt('focus.reset.none')"
                 @click.stop="reset"
-              >Reset</button>
+              >{{ mt('focus.reset') }}</button>
               <button
                 v-if="point"
                 type="button"
                 class="k-media-hub-focus-remove"
                 :disabled="saving"
                 @click.stop="save('')"
-              >Remove</button>
+              >{{ mt('remove') }}</button>
             </span>
           </div>
         </div>
@@ -1494,36 +2346,84 @@ window.panel.plugin('kirbycode/media-hub', {
     },
 
     // ── Metadata form (shared by the Media Hub detail panel and the picker modal) ──
+    // Saves by itself: shortly after the last change, and at once when the form
+    // is left (see mediaHubLeave). Needs a :key with the file's UUID and the
+    // language, so every file and translation has a form of its own.
     'k-media-hub-meta-form': {
+      mixins: [mediaHubTexts],
       props: {
         file:     { type: Object,  required: true },
-        allTags:  { type: Array,   default: () => [] },
         readonly: { type: Boolean, default: false },
       },
       emits: ['saved'],
 
       data() {
         return {
-          form:     this.formFrom(this.file),
-          tagInput: '',
-          saving:   false,
+          form:       this.formFrom(this.file),
+          baseline:   this.formFrom(this.file), // as stored on the server
+          language:   this.$panel.language ? this.$panel.language.code : null,
+          timer:      null,
+          running:    null,  // promise of the request on its way
+          held:       false, // no more saving: the file gets deleted
+          saved:      false, // at least once
+          error:      null,  // why the last attempt failed
+          suggesting: false,
+          suggestion: '',
+          moreOpen:   !!this.file.photographer,
         };
       },
 
       watch: {
-        file(newFile) {
-          this.form     = this.formFrom(newFile);
-          this.tagInput = '';
+        // New data from outside must not replace what the editor is typing
+        file(file) {
+          const stored = this.formFrom(file);
+          for (const key of Object.keys(stored)) {
+            if (!(key in this.changes)) this.form[key] = stored[key];
+            this.baseline[key] = stored[key];
+          }
+        },
+
+        changes() {
+          clearTimeout(this.timer);
+          if (this.isDirty) this.timer = setTimeout(() => this.save(), 1000);
+          else if (!this.running) this.error = null; // changed back by hand
         },
       },
 
+      mounted() {
+        window.addEventListener('beforeunload', this.onBeforeUnload);
+      },
+
+      // Left without asking first, e.g. through Kirby's menu
+      beforeUnmount() {
+        window.removeEventListener('beforeunload', this.onBeforeUnload);
+        this.flush().then(ok => {
+          if (!ok) this.fail('error.save', this.error);
+        });
+      },
+
       computed: {
-        encodedId() {
-          return encodeURIComponent(this.file.id).replace(/%2F/g, '+');
+        // Only what differs from the server, so nothing else is overwritten
+        changes() {
+          const changes = {};
+          for (const key of Object.keys(this.form)) {
+            if (this.form[key] !== this.baseline[key]) changes[key] = this.form[key];
+          }
+          return changes;
         },
-        // Unique per instance — the page view and the picker modal can both be mounted
-        datalistId() {
-          return 'k-media-hub-tag-suggestions-' + this._uid;
+        isDirty() {
+          return !this.readonly && !this.held && Object.keys(this.changes).length > 0;
+        },
+        status() {
+          if (this.running)           return 'saving';
+          if (this.error !== null)    return 'error';
+          if (this.isDirty)           return 'saving';
+          return this.saved ? 'saved' : 'idle';
+        },
+        // file.alt may be a fallback from the default language, which must not be
+        // edited or saved as if it were a translation — it is only the placeholder
+        altPlaceholder() {
+          return (this.file.altMissing && this.file.alt) || this.mt('meta.alt.placeholder');
         },
       },
 
@@ -1531,113 +2431,154 @@ window.panel.plugin('kirbycode/media-hub', {
         formFrom(file) {
           return {
             title:        file.title        || '',
-            alt:          file.alt          || '',
+            alt:          file.altMissing ? '' : (file.alt || ''),
             description:  file.description  || '',
             copyright:    file.copyright    || '',
             photographer: file.photographer || '',
             aigenerated:  file.aigenerated  || false,
-            tags:         [...(file.tags    || [])],
           };
         },
 
-        addTag() {
-          const tag = this.tagInput.trim().replace(/,\s*$/, '').trim();
-          if (tag && !this.form.tags.includes(tag)) {
-            this.form.tags.push(tag);
-          }
-          this.tagInput = '';
-        },
-
-        removeTag(idx) {
-          this.form.tags.splice(idx, 1);
-        },
-
-        async saveMetadata() {
-          if (this.readonly) return;
-          // Auto-flush any text currently in the tag input before saving
-          if (this.tagInput.trim()) {
-            this.addTag();
-          }
-          this.saving = true;
+        // Only shown: a suggestion goes live when the editor has accepted it
+        async suggestAlt() {
+          if (this.suggesting || this.readonly) return;
+          this.suggesting = true;
+          this.suggestion = '';
           try {
-            const payload = { ...this.form, tags: this.form.tags.join(', ') };
-            await this.$panel.api.patch(
-              'media-hub/files/' + this.encodedId + '/update',
-              payload
-            );
-            this.$panel.notification.success('Saved');
-            this.$emit('saved', { ...this.file, ...this.form, tags: [...this.form.tags] });
+            const encodedId = encodeURIComponent(this.file.id).replace(/%2F/g, '+');
+            const res = await this.$panel.api.post('media-hub/files/' + encodedId + '/suggest-alt', {});
+            if (!res || !res.alt) throw new Error((res && res.message) || this.mt('suggest.failed'));
+            this.suggestion = res.alt;
           } catch (e) {
-            this.$panel.notification.error('Save failed: ' + (e.message || e));
+            if (!this.held) this.$panel.notification.error(e.message || String(e));
           } finally {
-            this.saving = false;
+            this.suggesting = false;
           }
+        },
+
+        acceptSuggestion() {
+          this.form.alt   = this.suggestion;
+          this.suggestion = '';
+          this.save();
+        },
+
+        /** Sends the changes. Resolves to false if that failed. */
+        save() {
+          clearTimeout(this.timer);
+          if (this.running)  return this.running;
+          if (!this.isDirty) return Promise.resolve(true);
+
+          const changes = this.changes;
+          this.running = mediaHubUpdateFile(this.$panel.api, this.file.uuid, changes, this.language)
+            .then(() => {
+              Object.assign(this.baseline, changes);
+              this.error = null;
+              this.saved = true;
+              const updated = { ...this.file, ...changes };
+              if ('alt' in changes) updated.altMissing = this.file.type === 'image' && !changes.alt.trim();
+              this.$emit('saved', updated);
+              return true;
+            })
+            .catch(e => {
+              this.error = (e && e.message) || '';
+              return false;
+            })
+            .finally(() => {
+              this.running = null;
+            });
+          return this.running;
+        },
+
+        /** Saves everything now. Resolves to true if nothing is left to save. */
+        async flush() {
+          if (this.readonly || this.held) return true;
+          // More than once if something was typed while a request was running
+          while (this.running || this.isDirty) {
+            if (!(await this.save())) return false;
+          }
+          return true;
+        },
+
+        /** Back to what is stored */
+        discard() {
+          this.form  = { ...this.baseline };
+          this.error = null;
+        },
+
+        /** Stops (or resumes) saving */
+        hold(held) {
+          clearTimeout(this.timer);
+          this.held = held;
+          if (!held && this.isDirty) this.save();
+        },
+
+        onBeforeUnload(e) {
+          if (!this.running && !this.isDirty) return;
+          e.preventDefault();
+          e.returnValue = '';
         },
       },
 
       template: `
-        <form class="k-media-hub-detail-form" @submit.prevent="saveMetadata">
-          <fieldset :disabled="readonly || saving" class="k-media-hub-meta-fieldset">
+        <form class="k-media-hub-detail-form" @submit.prevent="flush">
+          <fieldset :disabled="readonly" class="k-media-hub-meta-fieldset">
             <label class="k-media-hub-field">
-              <span>Title</span>
-              <input v-model="form.title" type="text" class="k-media-hub-input" placeholder="File title…" />
+              <span>{{ mt('meta.title') }}</span>
+              <input v-model="form.title" type="text" class="k-media-hub-input" :placeholder="file.readableName || mt('meta.title.placeholder')" />
             </label>
-            <label class="k-media-hub-field">
-              <span>Alt Text</span>
-              <input v-model="form.alt" type="text" class="k-media-hub-input" placeholder="Describe the image…" />
-            </label>
-            <label class="k-media-hub-field">
-              <span>Description</span>
-              <textarea v-model="form.description" class="k-media-hub-input k-media-hub-textarea" rows="3" placeholder="Optional description…"></textarea>
-            </label>
-            <div class="k-media-hub-field-row">
-              <label class="k-media-hub-field">
-                <span>Copyright</span>
-                <input v-model="form.copyright" type="text" class="k-media-hub-input" placeholder="© …" />
-              </label>
-              <label class="k-media-hub-field">
-                <span>Photographer</span>
-                <input v-model="form.photographer" type="text" class="k-media-hub-input" placeholder="Name…" />
-              </label>
+            <div class="k-media-hub-field">
+              <div class="k-media-hub-field-head">
+                <span>{{ mt('meta.alt') }}</span>
+                <button
+                  v-if="file.canSuggestAlt && !readonly"
+                  type="button"
+                  class="k-media-hub-suggest"
+                  :disabled="suggesting"
+                  @click="suggestAlt"
+                ><span aria-hidden="true">✨</span> {{ suggesting ? mt('suggest.loading') : mt('suggest') }}</button>
+              </div>
+              <textarea v-model="form.alt" rows="2" class="k-media-hub-input k-media-hub-alt-input" :aria-label="mt('meta.alt')" :placeholder="altPlaceholder" @keydown.enter.prevent></textarea>
+              <div v-if="suggestion" class="k-media-hub-suggestion" role="status">
+                <p>{{ suggestion }}</p>
+                <div>
+                  <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click="acceptSuggestion">{{ mt('suggest.accept') }}</button>
+                  <button type="button" class="k-media-hub-btn" @click="suggestion = ''">{{ mt('suggest.discard') }}</button>
+                </div>
+              </div>
             </div>
+            <label class="k-media-hub-field">
+              <span>{{ mt('meta.description') }}</span>
+              <textarea v-model="form.description" class="k-media-hub-input k-media-hub-textarea" rows="3" :placeholder="mt('meta.description.placeholder')"></textarea>
+            </label>
+            <label class="k-media-hub-field">
+              <span>{{ mt('meta.copyright') }}</span>
+              <input v-model="form.copyright" type="text" class="k-media-hub-input" placeholder="© …" />
+            </label>
             <label class="k-media-hub-field k-media-hub-field--checkbox">
-              <span>AI-Generated</span>
+              <span>{{ mt('files.ai') }}</span>
               <span class="k-media-hub-toggle">
                 <input v-model="form.aigenerated" type="checkbox" class="k-media-hub-toggle-input" />
                 <span class="k-media-hub-toggle-track"></span>
               </span>
             </label>
-            <div class="k-media-hub-field">
-              <span>Tags</span>
-              <div class="k-media-hub-tags-editor">
-                <div v-if="form.tags.length" class="k-media-hub-tag-chips">
-                  <span v-for="(tag, i) in form.tags" :key="i" class="k-media-hub-tag-chip">
-                    {{ tag }}
-                    <button v-if="!readonly" type="button" @click.prevent="removeTag(i)" title="Remove tag">×</button>
-                  </span>
-                </div>
-                <input
-                  v-if="!readonly"
-                  v-model="tagInput"
-                  type="text"
-                  class="k-media-hub-input k-media-hub-tag-add-input"
-                  placeholder="Add tag and press Enter…"
-                  :list="datalistId"
-                  @keydown.enter.prevent="addTag"
-                />
-                <datalist :id="datalistId">
-                  <option v-for="t in allTags" :key="t" :value="t" />
-                </datalist>
-              </div>
-            </div>
+            <details class="k-media-hub-more-fields" :open="moreOpen" @toggle="moreOpen = $event.target.open">
+              <summary>{{ mt('meta.more') }}</summary>
+              <label class="k-media-hub-field">
+                <span>{{ mt('meta.photographer') }}</span>
+                <input v-model="form.photographer" type="text" class="k-media-hub-input" :placeholder="mt('meta.photographer.placeholder')" />
+              </label>
+            </details>
           </fieldset>
-          <p v-if="readonly" class="k-media-hub-meta-readonly">You don't have permission to edit this file's metadata.</p>
-          <button
-            v-else
-            type="submit"
-            class="k-media-hub-btn k-media-hub-btn--primary k-media-hub-btn--full"
-            :disabled="saving"
-          >{{ saving ? 'Saving…' : 'Save Metadata' }}</button>
+          <p v-if="readonly" class="k-media-hub-meta-readonly">{{ mt('meta.readonly') }}</p>
+          <div v-else :class="['k-media-hub-save-status', 'is-' + status]" role="status">
+            <template v-if="status === 'error'">
+              <span>{{ mt('meta.unsaved') }}{{ error ? ': ' + error : '' }}</span>
+              <button type="button" class="k-media-hub-btn" @click="flush">{{ mt('meta.retry') }}</button>
+            </template>
+            <span v-else-if="status === 'saving'">{{ mt('meta.saving') }}</span>
+            <span v-else-if="status === 'saved'">✓ {{ mt('saved') }}</span>
+            <span v-else>{{ mt('meta.autosave') }}</span>
+          </div>
         </form>
       `,
     },
@@ -1707,38 +2648,58 @@ window.panel.plugin('kirbycode/media-hub', {
     },
 
     'k-media-hub-file-detail': {
+      mixins: [mediaHubTexts],
       props: {
-        file:    { type: Object,  required: true },
-        apiUrl:  { type: String,  required: true },
-        allTags: { type: Array,   default: () => [] },
-        isPro:   { type: Boolean, default: false },
+        file:     { type: Object,  required: true },
+        apiUrl:   { type: String,  required: true },
+        isPro:    { type: Boolean, default: false },
+        isAdmin:  { type: Boolean, default: false },
+        folders:  { type: Array,   default: () => [] }, // { path, label }: where the file can go
+        position: { type: Number,  default: 0 }, // in the list, 0: not in there
+        total:    { type: Number,  default: 0 },
+        hasNext:  { type: Boolean, default: false },
       },
-      emits: ['close', 'updated', 'deleted', 'optimized', 'replaced', 'renamed'],
+      emits: ['close', 'step', 'updated', 'deleted', 'optimized', 'replaced', 'renamed', 'moved'],
+
+      beforeUnmount() {
+        this.gone = true;
+      },
 
       data() {
         return {
+          gone:       false,
+          videoInfo:  null, // duration and size, read by the player
           deleting:   false,
           optimizing: false,
           replacing:  false,
           renaming:    false,
           renameOpen:  false,
           renameValue: '',
-          usageOpen:    false,
-          usageLoading: false,
-          usageLoaded:  false,
-          usageCount:   '?',
-          usageList:    [],
+          moveOpen:    false,
+          moveTarget:  '',
+          moving:      false,
+          usage:       null, // { count, usages, failed }, null while loading
         };
       },
 
       watch: {
-        file() {
-          this.usageOpen   = false;
-          this.usageLoaded = false;
-          this.usageCount  = '?';
-          this.usageList   = [];
+        'file.url'() {
+          this.videoInfo = null;
+        },
+
+        // Another file, not just new data of the same one
+        'file.uuid'() {
           this.renameOpen  = false;
           this.renameValue = '';
+          this.moveOpen    = false;
+        },
+
+        // Another file, or another language for the titles of the pages
+        formKey: {
+          immediate: true,
+          handler() {
+            this.loadUsage();
+          },
         },
       },
 
@@ -1760,12 +2721,73 @@ window.panel.plugin('kirbycode/media-hub', {
           const dot  = name.lastIndexOf('.');
           return dot > 0 ? name.slice(dot) : '';
         },
+        readonly() {
+          return this.file.canUpdate === false;
+        },
+        dimensions() {
+          const { width, height } = this.videoInfo || this.file;
+          return width && height ? width + ' × ' + height : '';
+        },
+        // "WEBP · 1920 × 1080 · 212 KB · hochgeladen 28.11.2026"
+        info() {
+          const uploaded = this.formatDate(this.file.uploaddate);
+          const changed  = this.formatDate(this.file.modified);
+          return [
+            (this.file.extension || '').toUpperCase(),
+            this.dimensions,
+            this.videoInfo && this.videoInfo.duration,
+            this.file.niceSize,
+            uploaded ? this.mt('file.uploaded', { date: uploaded }) : changed && this.mt('file.changed', { date: changed }),
+          ].filter(Boolean).join(' · ');
+        },
+        // Pages the user may not read are counted, but not named
+        usageMore() {
+          return this.usage ? this.usage.count - this.usage.usages.length : 0;
+        },
+        canOptimize() {
+          return this.isPro && this.isAdmin && this.file.type === 'image' && !['svg', 'gif'].includes(this.file.extension);
+        },
+        canMove() {
+          return this.isPro && this.isAdmin && this.file.canDelete !== false && this.moveTargets.length > 0;
+        },
+        // Every folder except the one the file is in
+        moveTargets() {
+          const current = (this.file.parent || '').split('/').slice(1).join('/');
+          return this.folders.filter(f => f.path !== current);
+        },
+        formKey() {
+          return this.file.uuid + ':' + (this.$panel.language ? this.$panel.language.code : '');
+        },
         canRename() {
           return this.isPro && this.file.canRename !== false;
         },
       },
 
       methods: {
+        /** Waits until everything is stored. Resolves to false if that failed. */
+        async flush() {
+          if (!(await this.$refs.form.flush())) return false;
+          // A focus point on its way
+          await (mediaHubUpdates[this.file.uuid] || Promise.resolve()).catch(() => {});
+          return true;
+        },
+
+        discard() {
+          this.$refs.form.discard();
+        },
+
+        hold(held) {
+          if (this.$refs.form) this.$refs.form.hold(held);
+        },
+
+        // Changes of the file itself only start when its texts are stored
+        async ready() {
+          const uuid = this.file.uuid;
+          if (await this.flush()) return !this.gone && this.file.uuid === uuid;
+          this.fail('error.save', this.$refs.form && this.$refs.form.error);
+          return false;
+        },
+
         startRename() {
           if (!this.canRename) return;
           this.renameValue = this.baseName;
@@ -1788,6 +2810,7 @@ window.panel.plugin('kirbycode/media-hub', {
 
           this.renaming = true;
           try {
+            if (!(await this.ready())) return;
             const res = await this.$panel.api.post(
               'media-hub/files/' + this.encodedId + '/rename',
               { name }
@@ -1796,15 +2819,15 @@ window.panel.plugin('kirbycode/media-hub', {
             // A refused rename (duplicate name, empty slug) comes back as
             // status:error with a message rather than an HTTP error
             if (res && res.status === 'error') {
-              this.$panel.notification.error(res.message || 'Rename failed');
+              this.$panel.notification.error(res.message || this.mt('error.rename'));
               return;
             }
 
-            this.$panel.notification.success('Renamed to ' + res.filename);
+            this.done(this.mt('file.renamed', { name: res.filename }));
             this.renameOpen = false;
             this.$emit('renamed', res);
           } catch (e) {
-            this.$panel.notification.error('Rename failed: ' + (e.message || String(e)));
+            this.fail('error.rename', e);
           } finally {
             this.renaming = false;
           }
@@ -1821,26 +2844,63 @@ window.panel.plugin('kirbycode/media-hub', {
 
           this.replacing = true;
           try {
+            if (!(await this.ready())) return;
             const apiBase = this.apiUrl.replace(/\/media-hub\/?$/, '/');
             const updated = await mediaHubReplaceFile(apiBase, this.file.id, upload);
-            this.$panel.notification.success('File replaced — every page using it now shows the new version');
+            this.done(this.mt('file.replaced'));
             this.$emit('replaced', updated);
           } catch (err) {
-            this.$panel.notification.error('Replace failed: ' + (err.message || String(err)));
+            this.fail('error.replace', err);
           } finally {
             this.replacing = false;
           }
         },
 
         async deleteFile() {
-          if (!confirm('Delete "' + this.file.filename + '"? This cannot be undone.')) return;
+          if (this.deleting) return;
+          const file = this.file;
+          const id   = this.encodedId;
           this.deleting = true;
           try {
-            await this.$panel.api.delete('media-hub/files/' + this.encodedId + '/delete');
-            this.$panel.notification.success('File deleted');
-            this.$emit('deleted', this.file.id);
+            // Always ask the server: the file may have been used somewhere
+            // since the panel was opened
+            let usage;
+            try {
+              usage = await this.$panel.api.get('media-hub/usage/' + encodeURIComponent(file.uuid));
+              if (!usage || typeof usage.count !== 'number') throw new Error('Unexpected response');
+            } catch (e) {
+              this.$panel.notification.error(this.mt('delete.checkfailed'));
+              return;
+            }
+            // Panel closed or another file opened in the meantime
+            if (this.gone || this.file.id !== file.id) return;
+
+            const parts = [this.mt('delete.file', { name: file.filename })];
+            if (usage.count) {
+              const titles = (usage.usages || []).map(u => u.title || u.pageId);
+              // No titles: only used on pages this user may not read
+              parts.push(this.mt('delete.used.' + (titles.length ? 'one' : 'hidden'), {
+                count: usage.count,
+                names: mediaHubNameList(this.mt, titles, usage.count),
+              }));
+            }
+            parts.push(this.mt('delete.final'));
+            if (!confirm(parts.join('\n\n'))) return;
+
+            // Nothing may be saved to the file any more
+            this.hold(true);
+            await (mediaHubUpdates[file.uuid] || Promise.resolve()).catch(() => {});
+            try {
+              await this.$panel.api.delete('media-hub/files/' + id + '/delete');
+            } catch (e) {
+              if (this.file.uuid === file.uuid) this.hold(false);
+              throw e;
+            }
+            this.done(this.mtn('deleted', 1));
+            this.$emit('deleted', file.id);
           } catch (e) {
-            this.$panel.notification.error('Delete failed: ' + (e.message || e));
+            this.fail('error.delete', e);
+          } finally {
             this.deleting = false;
           }
         },
@@ -1848,55 +2908,90 @@ window.panel.plugin('kirbycode/media-hub', {
         async optimizeFile() {
           this.optimizing = true;
           try {
+            if (!(await this.ready())) return;
+            const file = this.file;
             const res  = await this.$panel.api.post('media-hub/files/' + this.encodedId + '/optimize', {});
             const data = (res && res.data) ? res.data : (res || {});
             const c    = data.compressed;
             let msg;
 
             if (!c) {
-              msg = 'No change — GD extension not available, or file type not supported';
+              msg = this.mt('optimize.unavailable');
             } else if (c.saved > 0) {
-              const before = (c.originalSize / 1024 / 1024).toFixed(2);
-              const after  = (c.newSize / 1024 / 1024).toFixed(2);
-              msg = 'Saved ' + c.percent + '% · ' + before + ' MB → ' + after + ' MB';
-              if (data.converted) msg += ' · Converted to WebP';
+              const mb = bytes => (bytes / 1024 / 1024).toLocaleString(this.mt('locale'), { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+              msg = this.mt('optimize.saved', { percent: c.percent, before: mb(c.originalSize), after: mb(c.newSize) });
+              if (data.converted) msg += ' · ' + this.mt('optimize.webp');
             } else {
-              msg = 'Already optimal — no further size reduction possible';
+              msg = this.mt('optimize.optimal');
             }
 
-            this.$panel.notification.success(msg);
+            this.done(msg);
             this.$emit('optimized', {
-              id:        this.file.id,
-              uuid:      data.uuid      || null,
+              uuid:      file.uuid,
               converted: data.converted || false,
-              newId:     data.newId     || null,
             });
           } catch (e) {
-            this.$panel.notification.error('Optimization failed: ' + (e.message || String(e)));
+            this.fail('error.optimize', e);
           } finally {
             this.optimizing = false;
           }
         },
 
-        async toggleUsage() {
-          this.usageOpen = !this.usageOpen;
-          if (this.usageOpen && !this.usageLoaded) {
-            await this.loadUsage();
+        async loadUsage() {
+          const key = this.formKey;
+          let usage;
+          this.usage = null;
+          try {
+            const res = await this.$panel.api.get('media-hub/usage/' + encodeURIComponent(this.file.uuid));
+            usage = { count: res.count, usages: res.usages || [] };
+          } catch (e) {
+            usage = { count: 0, usages: [], failed: true };
+          }
+          // Not if another file was opened meanwhile
+          if (key === this.formKey) this.usage = usage;
+        },
+
+        async copyUrl() {
+          try {
+            await mediaHubCopy(this.file.url);
+            this.done(this.mt('file.copied'));
+          } catch (e) {
+            this.fail('error.copy', this.file.url);
           }
         },
 
-        async loadUsage() {
-          if (!this.file.uuid) return;
-          this.usageLoading = true;
+        download() {
+          mediaHubDownload([this.file]);
+        },
+
+        toggleMove() {
+          this.moveOpen   = !this.moveOpen;
+          this.moveTarget = this.moveTargets[0].path;
+          this.$nextTick(() => {
+            if (this.$refs.moveForm) this.$refs.moveForm.scrollIntoView({ block: 'nearest' });
+          });
+        },
+
+        async moveFile() {
+          if (this.moving) return;
+          this.moving = true;
           try {
-            const res      = await this.$panel.api.get('media-hub/usage/' + encodeURIComponent(this.file.uuid));
-            this.usageList  = res.usages || [];
-            this.usageCount = res.count  != null ? res.count : this.usageList.length;
-            this.usageLoaded = true;
+            if (!(await this.ready())) return;
+            const uuid = this.file.uuid;
+            const res  = await this.$panel.api.post('media-hub/bulk/move', {
+              ids:          [this.encodedId],
+              targetFolder: this.moveTarget,
+            });
+            if (!res || !res.moved) {
+              throw new Error((res && (res.message || (res.errors || [])[0])) || '');
+            }
+            this.done(this.mtn('moved', 1));
+            this.moveOpen = false;
+            this.$emit('moved', uuid);
           } catch (e) {
-            this.usageCount = '?';
+            this.fail('error.move', e);
           } finally {
-            this.usageLoading = false;
+            this.moving = false;
           }
         },
       },
@@ -1904,18 +2999,45 @@ window.panel.plugin('kirbycode/media-hub', {
       template: `
         <div class="k-media-hub-detail">
           <div class="k-media-hub-detail-header">
+            <button type="button" class="k-media-hub-detail-prev" :disabled="position < 2" :title="mt('file.previous')" @click="$emit('step', -1)">‹ {{ mt('previous') }}</button>
+            <button type="button" class="k-media-hub-detail-next" :disabled="!hasNext" :title="mt('file.next')" @click="$emit('step', 1)">{{ mt('next') }} ›</button>
+            <span class="k-media-hub-detail-position">{{ position ? position + ' / ' + total : '' }}</span>
+            <button type="button" class="k-media-hub-detail-close" :title="mt('close')" :aria-label="mt('close')" @click="$emit('close')">×</button>
+          </div>
+
+          <div class="k-media-hub-detail-preview">
+            <k-media-hub-focus
+              v-if="file.type === 'image' && file.url"
+              :key="file.uuid"
+              :file="file"
+              :src="file.url"
+              :readonly="readonly"
+              @saved="$emit('updated', $event)"
+            />
+            <k-media-hub-video v-else-if="file.type === 'video'" :key="file.url" :src="file.url" controls @info="videoInfo = $event">
+              <span class="k-media-hub-detail-icon">
+                <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              </span>
+            </k-media-hub-video>
+            <k-media-hub-document v-else :key="'doc:' + file.url" :file="file" full>
+              <span class="k-media-hub-detail-icon">
+                <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+              </span>
+            </k-media-hub-document>
+          </div>
+
+          <div class="k-media-hub-detail-name">
             <span v-if="!renameOpen" class="k-media-hub-detail-filename" :title="file.filename">{{ file.filename }}</span>
             <button
               v-if="canRename && !renameOpen"
               type="button"
               class="k-media-hub-rename-toggle"
-              title="Rename file — pages using it keep working"
+              :title="mt('file.rename.title')"
               @click="startRename"
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
             </button>
-            <span v-if="renameOpen" class="k-media-hub-detail-filename">Rename file</span>
-            <button class="k-media-hub-btn" @click="$emit('close')" title="Close">×</button>
+            <span v-if="renameOpen" class="k-media-hub-detail-filename">{{ mt('file.rename') }}</span>
           </div>
 
           <!-- Rename keeps the UUID, so every page using the file still resolves it -->
@@ -1927,133 +3049,66 @@ window.panel.plugin('kirbycode/media-hub', {
                 type="text"
                 class="k-media-hub-input"
                 :disabled="renaming"
-                placeholder="File name…"
+                :placeholder="mt('file.rename.name')"
                 @keydown.esc.prevent="cancelRename"
               />
               <span class="k-media-hub-rename-ext">{{ extension }}</span>
             </div>
             <div class="k-media-hub-rename-actions">
-              <button type="button" class="k-media-hub-btn" :disabled="renaming" @click="cancelRename">Cancel</button>
+              <button type="button" class="k-media-hub-btn" :disabled="renaming" @click="cancelRename">{{ mt('cancel') }}</button>
               <button type="submit" class="k-media-hub-btn k-media-hub-btn--primary" :disabled="renaming || !renameValue.trim()">
-                {{ renaming ? 'Renaming…' : 'Save' }}
+                {{ renaming ? mt('renaming') : mt('save') }}
               </button>
             </div>
           </form>
 
-          <div class="k-media-hub-detail-preview">
-            <k-media-hub-focus
-              v-if="file.type === 'image' && file.url"
-              :file="file"
-              :src="file.url"
-              :readonly="file.canUpdate === false"
-              @saved="$emit('updated', $event)"
-            />
-            <div v-else class="k-media-hub-detail-icon">
-              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-            </div>
-          </div>
-
-          <div class="k-media-hub-detail-meta">
-            <div><strong>Size:</strong> {{ file.niceSize }}</div>
-            <div><strong>Type:</strong> {{ (file.extension || '').toUpperCase() }}</div>
-            <div><strong>Modified:</strong> {{ file.modified }}</div>
-          </div>
-
-          <div class="k-media-hub-detail-copy">
-            <input
-              :value="file.url"
-              readonly
-              class="k-media-hub-input k-media-hub-url-input"
-              @click="$event.target.select()"
-              title="File URL — click to select"
-            />
-          </div>
-
-          <!-- Replace: new content, same file — references stay intact -->
-          <div v-if="file.canReplace !== false" class="k-media-hub-replace">
-            <button
-              type="button"
-              class="k-media-hub-btn k-media-hub-btn--outlined k-media-hub-btn--full"
-              :disabled="replacing"
-              title="Upload a new version — every page using this file updates"
-              @click="pickReplacement"
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-              {{ replacing ? 'Replacing…' : 'Replace file' }}
-            </button>
-            <input
-              ref="replaceInput"
-              type="file"
-              :accept="replaceAccept || null"
-              style="display:none"
-              @change="onReplacementChosen"
-            />
-          </div>
-
-          <div class="k-media-hub-detail-section-heading">Metadata</div>
           <k-media-hub-meta-form
+            ref="form"
+            :key="formKey"
             :file="file"
-            :all-tags="allTags"
+            :readonly="readonly"
             @saved="$emit('updated', $event)"
           />
 
-          <!-- Usage tracking -->
-          <div class="k-media-hub-detail-section-heading">Usage</div>
-          <div class="k-media-hub-usage">
-            <div class="k-media-hub-usage-toggle" role="button" tabindex="0" @click="toggleUsage" @keydown.enter.space.prevent="toggleUsage">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-              Used on {{ usageCount }} page{{ usageCount !== 1 ? 's' : '' }}
-              <span>{{ usageOpen ? '▲' : '▼' }}</span>
-            </div>
-            <div v-if="usageOpen">
-              <div v-if="usageLoading" class="k-media-hub-usage-loading">Checking…</div>
-              <ul v-else-if="usageList.length" class="k-media-hub-usage-list">
-                <li v-for="u in usageList" :key="u.pageId">
-                  <a :href="u.url" target="_blank">{{ u.title || u.pageId }}</a>
-                  <small>({{ u.field }})</small>
-                </li>
-              </ul>
-              <p v-else class="k-media-hub-usage-empty">Not used on any page.</p>
+          <div class="k-media-hub-detail-meta">
+            <div>{{ info }}</div>
+            <div class="k-media-hub-usage">
+              <template v-if="!usage">{{ mt('checking') }}</template>
+              <template v-else-if="usage.failed">{{ mt('usage.failed') }}</template>
+              <template v-else-if="!usage.count">{{ mt('usage.none') }}</template>
+              <template v-else-if="!usage.usages.length">{{ mt('usage.hidden') }}</template>
+              <template v-else>
+                {{ mt('usage.on') }}
+                <span v-for="(u, i) in usage.usages" :key="u.pageId">{{ i ? ', ' : '' }}<a :href="u.url" target="_blank" :title="u.field">{{ u.title || u.pageId }}</a></span>
+                <span v-if="usageMore > 0">{{ ' ' + mt('delete.more', { count: usageMore }) }}</span>
+              </template>
             </div>
           </div>
 
-          <!-- Media Optimization (images only, not SVG/GIF) — Pro feature -->
-          <div v-if="file.type === 'image' && !['svg','gif'].includes(file.extension)" class="k-media-hub-optimize-section">
-            <div class="k-media-hub-detail-section-heading">Optimization</div>
-            <template v-if="isPro">
-              <div class="k-media-hub-optimize-badges">
-                <span v-if="['jpg','jpeg','png'].includes(file.extension)" class="k-media-hub-opt-badge k-media-hub-opt-badge--webp">→ WebP</span>
-                <span v-if="file.extension === 'webp'" class="k-media-hub-opt-badge k-media-hub-opt-badge--webp">WebP ✓</span>
-                <span class="k-media-hub-opt-badge">Compress</span>
-              </div>
-              <button
-                type="button"
-                class="k-media-hub-btn k-media-hub-btn--outlined k-media-hub-btn--full"
-                :disabled="optimizing"
-                @click="optimizeFile"
-              >{{ optimizing ? 'Optimizing…' : 'Re-optimize' }}</button>
-            </template>
-            <k-media-hub-upgrade v-else feature="Image Optimization" />
+          <div class="k-media-hub-detail-actions">
+            <!-- Replace: new content, same file, so the pages using it keep working -->
+            <button v-if="file.canReplace !== false" type="button" class="k-media-hub-btn" :disabled="replacing" :title="mt('file.replace.title')" @click="pickReplacement">{{ replacing ? mt('file.replacing') : mt('file.replace') }}</button>
+            <input ref="replaceInput" type="file" :accept="replaceAccept || null" style="display:none" @change="onReplacementChosen" />
+            <button type="button" class="k-media-hub-btn" :title="file.url" @click="copyUrl">{{ mt('file.copy') }}</button>
+            <button type="button" class="k-media-hub-btn" @click="download">{{ mt('download') }}</button>
+            <button v-if="canMove" type="button" :class="['k-media-hub-btn', { 'k-media-hub-btn--active': moveOpen }]" @click="toggleMove">{{ mt('move') }}</button>
+            <button v-if="canOptimize" type="button" class="k-media-hub-btn" :disabled="optimizing" @click="optimizeFile">{{ optimizing ? mt('optimize.running') : mt('optimize') }}</button>
+            <button v-if="file.canDelete !== false" type="button" class="k-media-hub-btn k-media-hub-btn--danger-outline" :disabled="deleting" @click="deleteFile">{{ deleting ? mt('deleting') : mt('delete') }}</button>
           </div>
-
-          <div v-if="file.canDelete !== false" class="k-media-hub-detail-danger-section">
-            <div class="k-media-hub-detail-section-heading" style="color:var(--color-negative,#e53e3e)">Danger Zone</div>
-            <div class="k-media-hub-detail-danger">
-              <button
-                class="k-media-hub-btn k-media-hub-btn--danger k-media-hub-btn--full"
-                :disabled="deleting"
-                @click="deleteFile"
-              >{{ deleting ? 'Deleting…' : 'Delete File' }}</button>
-            </div>
-          </div>
+          <form v-if="moveOpen" ref="moveForm" class="k-media-hub-detail-move" @submit.prevent="moveFile">
+            <select v-model="moveTarget" class="k-media-hub-input k-media-hub-select" :aria-label="mt('folder.move.to')">
+              <option v-for="f in moveTargets" :key="f.path" :value="f.path">{{ f.label }}</option>
+            </select>
+            <button type="submit" class="k-media-hub-btn k-media-hub-btn--primary" :disabled="moving">{{ mt('move') }}</button>
+          </form>
 
           <!-- Upgrade CTA — shown for Free users at bottom of panel -->
           <div v-if="!isPro" class="k-media-hub-detail-upgrade">
             <div class="k-media-hub-detail-upgrade-inner">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
               <div class="k-media-hub-detail-upgrade-text">
-                <strong>Unlock Pro Smart</strong>
-                <span>Tags · Smart filters · Bulk ops · WebP · Duplicates</span>
+                <strong>{{ mt('pro.unlock') }}</strong>
+                <span>{{ mt('pro.unlock.list') }}</span>
               </div>
               <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank" class="k-media-hub-btn k-media-hub-btn--primary k-media-hub-btn--sm">
                 €40 →
@@ -2066,6 +3121,7 @@ window.panel.plugin('kirbycode/media-hub', {
 
     // ── Duplicate detection view ───────────────────────────────────────────
     'k-media-hub-duplicates': {
+      mixins: [mediaHubTexts],
       props: {
         apiUrl: { type: String, required: true },
       },
@@ -2079,6 +3135,7 @@ window.panel.plugin('kirbycode/media-hub', {
           similar:  [],
           stats:    {},
           working:  false,
+          keep:     {}, // group hash => id of the file that stays
         };
       },
 
@@ -2087,6 +3144,10 @@ window.panel.plugin('kirbycode/media-hub', {
       },
 
       methods: {
+        title(file) {
+          return mediaHubTitle(file);
+        },
+
         async scan() {
           this.loading  = true;
           this.tooLarge = false;
@@ -2095,66 +3156,90 @@ window.panel.plugin('kirbycode/media-hub', {
             this.exact   = res.exact   || [];
             this.similar = res.similar || [];
             this.stats   = res.stats   || {};
+            this.suggest();
           } catch (e) {
             if (e.status === 422 && e.tooLarge) {
               this.tooLarge = true;
             } else {
-              this.$panel.notification.error('Scan failed: ' + (e.message || e));
+              this.fail('error.duplicates', e);
             }
           } finally {
             this.loading = false;
           }
         },
 
-        async keepFile(keepId, groupFiles) {
-          this.working = true;
-          const toDelete = groupFiles.filter(f => f.id !== keepId);
-          let deleted = 0;
-          for (const f of toDelete) {
-            try {
-              const enc = encodeURIComponent(f.id).replace(/%2F/g, '+');
-              await this.$panel.api.delete('media-hub/files/' + enc + '/delete');
-              deleted++;
-            } catch (e) {
-              this.$panel.notification.error('Could not delete ' + f.filename);
+        // The file a group is merged into: the most used, then one with alt
+        // text, then the oldest. Groups the editor already chose for stay.
+        suggest() {
+          const keep = {};
+          for (const group of this.exact) {
+            const ids = group.files.map(f => f.id);
+            if (ids.includes(this.keep[group.hash])) {
+              keep[group.hash] = this.keep[group.hash];
+              continue;
             }
+            const best = [...group.files].sort((a, b) =>
+              (b.usageCount || 0) - (a.usageCount || 0)
+              || (b.alt ? 1 : 0) - (a.alt ? 1 : 0)
+              || (a.uploaddate || a.modified || '').localeCompare(b.uploaddate || b.modified || '')
+            )[0];
+            keep[group.hash] = best.id;
           }
-          if (deleted) {
-            this.$panel.notification.success(deleted + ' file(s) deleted');
+          this.keep = keep;
+        },
+
+        // Uses of the copies switch to the kept file, then the copies are deleted
+        async merge(group) {
+          const keep   = group.files.find(f => f.id === this.keep[group.hash]);
+          const copies = group.files.filter(f => f !== keep);
+          if (!keep || !copies.length) return;
+          const name = this.title(keep);
+          if (!confirm(this.mt('duplicates.merge.confirm.' + (copies.length === 1 ? 'one' : 'other'), { name, count: copies.length }))) return;
+
+          const encode = id => encodeURIComponent(id).replace(/%2F/g, '+');
+          this.working = true;
+          try {
+            const res = await this.$panel.api.post('media-hub/duplicates/merge', {
+              keep:   encode(keep.id),
+              remove: copies.map(f => encode(f.id)),
+            });
+            if (res && res.errors && res.errors.length) {
+              this.fail('error.delete', res.errors.join(', '));
+            } else {
+              this.done(this.mt('duplicates.merged', { name }));
+            }
             this.$emit('changed');
+          } catch (e) {
+            this.fail('error.merge', e);
+          } finally {
+            this.working = false;
           }
-          this.working = false;
           await this.scan();
         },
 
         async deleteSingle(file) {
           this.working = true;
           try {
+            if (!await mediaHubConfirmDelete(
+              this,
+              { ids: [file.id] },
+              this.mt('delete.file', { name: file.filename })
+            )) return;
             const enc = encodeURIComponent(file.id).replace(/%2F/g, '+');
             await this.$panel.api.delete('media-hub/files/' + enc + '/delete');
-            this.$panel.notification.success('Deleted ' + file.filename);
+            this.done(this.mt('file.deleted', { name: file.filename }));
             this.$emit('changed');
             await this.scan();
           } catch (e) {
-            this.$panel.notification.error('Could not delete ' + file.filename);
+            this.fail('error.delete', file.filename);
           } finally {
             this.working = false;
           }
         },
 
-        keepOldest(groupFiles) {
-          const sorted = [...groupFiles].sort((a, b) => (a.modified || '').localeCompare(b.modified || ''));
-          this.keepFile(sorted[0].id, groupFiles);
-        },
-
-        keepNewest(groupFiles) {
-          const sorted = [...groupFiles].sort((a, b) => (b.modified || '').localeCompare(a.modified || ''));
-          this.keepFile(sorted[0].id, groupFiles);
-        },
-
-        keepShortest(groupFiles) {
-          const sorted = [...groupFiles].sort((a, b) => a.filename.length - b.filename.length);
-          this.keepFile(sorted[0].id, groupFiles);
+        // Merging deletes the copies
+        canClean(groupFiles) {
+          return groupFiles.every(f => f.canDelete !== false);
         },
 
       },
@@ -2166,106 +3251,121 @@ window.panel.plugin('kirbycode/media-hub', {
           <div class="k-media-hub-dupes-header">
             <div class="k-media-hub-dupes-title">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-              Duplicate Detection
+              {{ mt('duplicates.title') }}
             </div>
             <button type="button" class="k-media-hub-btn" @click="scan" :disabled="loading || working">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-              Re-scan
+              {{ mt('duplicates.rescan') }}
             </button>
           </div>
 
           <!-- Loading -->
           <div v-if="loading" class="k-media-hub-dupes-scanning">
             <div class="k-media-hub-spinner"></div>
-            <span>Scanning for duplicates…</span>
+            <span>{{ mt('duplicates.scanning') }}</span>
           </div>
 
           <!-- Library too large -->
           <div v-else-if="tooLarge" class="k-media-hub-dupes-clean">
             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-            <p>Library is too large to scan (max 500 files). Consider organising files into folders and scanning in batches.</p>
+            <p>{{ mt('duplicates.toolarge') }}</p>
           </div>
 
           <!-- All clean -->
           <div v-else-if="!exact.length && !similar.length" class="k-media-hub-dupes-clean">
             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-            <p>No duplicates found. Your library looks clean!</p>
+            <p>{{ mt('duplicates.empty') }}</p>
           </div>
 
           <template v-else>
 
             <!-- Summary banner -->
             <div class="k-media-hub-dupes-summary">
-              <span v-if="stats.exactGroups">
-                <strong>{{ stats.exactGroups }}</strong> group{{ stats.exactGroups > 1 ? 's' : '' }} of exact copies
-                (<strong>{{ stats.exactWasted }}</strong> redundant file{{ stats.exactWasted > 1 ? 's' : '' }})
-              </span>
+              <span v-if="stats.exactGroups">{{ mt('duplicates.summary.exact', { groups: stats.exactGroups, copies: stats.exactWasted }) }}</span>
               <span v-if="stats.exactGroups && stats.similarGroups"> &bull; </span>
-              <span v-if="stats.similarGroups">
-                <strong>{{ stats.similarGroups }}</strong> similar-name group{{ stats.similarGroups > 1 ? 's' : '' }}
-              </span>
+              <span v-if="stats.similarGroups">{{ mt('duplicates.summary.similar', { groups: stats.similarGroups }) }}</span>
             </div>
 
-            <!-- Exact duplicates -->
+            <!-- Identical files: pick the one that stays, merge the others into it -->
             <div v-if="exact.length" class="k-media-hub-dupes-section">
               <div class="k-media-hub-dupes-section-title">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                Exact Copies
-                <span class="k-media-hub-dupes-section-hint">— identical file content, safe to delete any copy</span>
+                {{ mt('duplicates.exact') }}
+                <span class="k-media-hub-dupes-section-hint">— {{ mt('duplicates.hint') }}</span>
               </div>
               <div v-for="group in exact" :key="group.hash" class="k-media-hub-dupes-group">
                 <div class="k-media-hub-dupes-group-actions">
-                  <span class="k-media-hub-dupes-group-count">{{ group.files.length }} files</span>
-                  <button type="button" class="k-media-hub-btn" :disabled="working" @click="keepShortest(group.files)" title="Keep the file with the shortest/cleanest name">Keep shortest name</button>
-                  <button type="button" class="k-media-hub-btn" :disabled="working" @click="keepOldest(group.files)"   title="Keep the oldest file, delete the rest">Keep oldest</button>
-                  <button type="button" class="k-media-hub-btn" :disabled="working" @click="keepNewest(group.files)"   title="Keep the newest file, delete the rest">Keep newest</button>
+                  <strong class="k-media-hub-dupes-group-title">{{ mt('duplicates.count', { count: group.files.length }) }}</strong>
+                  <span v-if="canClean(group.files)" class="k-media-hub-dupes-group-hint">{{ mt('duplicates.merge.hint') }}</span>
+                  <button v-if="canClean(group.files)" type="button" class="k-media-hub-btn k-media-hub-btn--primary" :disabled="working" @click="merge(group)">{{ mt('duplicates.merge') }}</button>
                 </div>
                 <div class="k-media-hub-dupes-cards">
-                  <div v-for="file in group.files" :key="file.id" class="k-media-hub-dupes-card">
+                  <label v-for="file in group.files" :key="file.id" :class="['k-media-hub-dupes-card', { 'is-kept': keep[group.hash] === file.id }]">
+                    <input v-if="canClean(group.files)" v-model="keep[group.hash]" type="radio" class="k-media-hub-dupes-radio" :name="'keep-' + group.hash" :value="file.id" :disabled="working" />
                     <div class="k-media-hub-dupes-card-thumb">
-                      <img v-if="file.thumb" :src="file.thumb" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover;border-radius:4px" />
-                      <svg v-else width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      <img v-if="file.thumb" :src="file.thumb" alt="" loading="lazy" />
+                      <k-media-hub-video v-else-if="file.type === 'video'" :key="file.url" :src="file.url">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      </k-media-hub-video>
+                      <k-media-hub-document v-else :key="'doc:' + file.url" :file="file">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      </k-media-hub-document>
                     </div>
                     <div class="k-media-hub-dupes-card-info">
-                      <span class="k-media-hub-dupes-card-name" :title="file.filename">{{ file.filename }}</span>
-                      <span class="k-media-hub-dupes-card-meta">{{ file.niceSize }} &bull; {{ file.modified }}</span>
+                      <span class="k-media-hub-dupes-card-name" :title="title(file)">
+                        {{ title(file) }}
+                        <span v-if="keep[group.hash] === file.id && canClean(group.files)" class="k-media-hub-dupes-kept">{{ mt('duplicates.keep.label') }}</span>
+                      </span>
+                      <span class="k-media-hub-dupes-card-file" :title="file.id">{{ file.filename }} &middot; {{ file.niceSize }}</span>
+                      <span class="k-media-hub-dupes-usage k-media-hub-usage">
+                        <template v-if="!file.usageCount">{{ mt('usage.none') }}</template>
+                        <template v-else-if="!file.usages || !file.usages.length">{{ mt('usage.hidden') }}</template>
+                        <template v-else>
+                          {{ mt('usage.on') }}
+                          <span v-for="(u, i) in file.usages" :key="u.pageId">{{ i ? ', ' : '' }}<a :href="u.url" target="_blank" :title="u.field" @click.stop>{{ u.title || u.pageId }}</a></span>
+                        </template>
+                      </span>
                     </div>
-                    <div class="k-media-hub-dupes-card-btns">
-                      <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" :disabled="working" @click="keepFile(file.id, group.files)">Keep this</button>
-                      <button type="button" class="k-media-hub-btn k-media-hub-btn--danger-outline" :disabled="working" @click="deleteSingle(file)">Delete</button>
-                    </div>
-                  </div>
+                  </label>
                 </div>
               </div>
             </div>
 
-            <!-- Similar names -->
+            <!-- Similar names: different content, so only deleting -->
             <div v-if="similar.length" class="k-media-hub-dupes-section">
               <div class="k-media-hub-dupes-section-title">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                Similar Names
-                <span class="k-media-hub-dupes-section-hint">— same base name, possibly different versions</span>
+                {{ mt('duplicates.similar') }}
+                <span class="k-media-hub-dupes-section-hint">— {{ mt('duplicates.similar.hint') }}</span>
               </div>
               <div v-for="group in similar" :key="group.baseName" class="k-media-hub-dupes-group">
                 <div class="k-media-hub-dupes-group-actions">
-                  <span class="k-media-hub-dupes-group-label">
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
-                    {{ group.baseName }}
-                  </span>
-                  <span class="k-media-hub-dupes-group-count">{{ group.files.length }} files</span>
+                  <strong class="k-media-hub-dupes-group-title">{{ group.baseName }}</strong>
+                  <span class="k-media-hub-dupes-group-hint">{{ mt('duplicates.files', { count: group.files.length }) }}</span>
                 </div>
                 <div class="k-media-hub-dupes-cards">
                   <div v-for="file in group.files" :key="file.id" class="k-media-hub-dupes-card">
                     <div class="k-media-hub-dupes-card-thumb">
-                      <img v-if="file.thumb" :src="file.thumb" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover;border-radius:4px" />
-                      <svg v-else width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      <img v-if="file.thumb" :src="file.thumb" alt="" loading="lazy" />
+                      <k-media-hub-video v-else-if="file.type === 'video'" :key="file.url" :src="file.url">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      </k-media-hub-video>
+                      <k-media-hub-document v-else :key="'doc:' + file.url" :file="file">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      </k-media-hub-document>
                     </div>
                     <div class="k-media-hub-dupes-card-info">
-                      <span class="k-media-hub-dupes-card-name" :title="file.filename">{{ file.filename }}</span>
-                      <span class="k-media-hub-dupes-card-meta">{{ file.niceSize }} &bull; {{ file.modified }}</span>
+                      <span class="k-media-hub-dupes-card-name" :title="title(file)">{{ title(file) }}</span>
+                      <span class="k-media-hub-dupes-card-file" :title="file.id">{{ file.filename }} &middot; {{ file.niceSize }} &middot; {{ formatDate(file.uploaddate || file.modified) }}</span>
+                      <span class="k-media-hub-dupes-usage k-media-hub-usage">
+                        <template v-if="!file.usageCount">{{ mt('usage.none') }}</template>
+                        <template v-else-if="!file.usages || !file.usages.length">{{ mt('usage.hidden') }}</template>
+                        <template v-else>
+                          {{ mt('usage.on') }}
+                          <span v-for="(u, i) in file.usages" :key="u.pageId">{{ i ? ', ' : '' }}<a :href="u.url" target="_blank" :title="u.field" @click.stop>{{ u.title || u.pageId }}</a></span>
+                        </template>
+                      </span>
                     </div>
                     <div class="k-media-hub-dupes-card-btns">
-                      <button type="button" class="k-media-hub-btn k-media-hub-btn--danger-outline" :disabled="working" @click="deleteSingle(file)">Delete</button>
+                      <button v-if="file.canDelete !== false" type="button" class="k-media-hub-btn k-media-hub-btn--danger-outline" :disabled="working" @click="deleteSingle(file)">{{ mt('delete') }}</button>
                     </div>
                   </div>
                 </div>
@@ -2283,8 +3383,9 @@ window.panel.plugin('kirbycode/media-hub', {
     // stacks above Kirby's own drawers/dialogs. Clicking a file shows an
     // "Attachment details" pane where metadata can be edited in place.
     'k-mediahubpicker-field': {
+      mixins: [mediaHubTexts],
       props: {
-        label:    { type: String,  default: 'Media Hub Files' },
+        label:    { type: String,  default: 'Media Hub' },
         help:     { type: String,  default: null },
         disabled: { type: Boolean, default: false },
         value:    { type: Array,   default: () => [] },
@@ -2296,22 +3397,26 @@ window.panel.plugin('kirbycode/media-hub', {
       data() {
         return {
           selected:              Array.isArray(this.value) ? [...this.value] : [],
+          fieldLabels:           null,
+          labelsReady:           false, // loaded, or failed: then the account's language is used
           showPicker:            false,
           mode:                  'pick', // pick | edit
           pickerItems:           [],
           pickerFolders:         [],
-          pickerTags:            [],
           pickerFolder:          '',
-          pickerTag:             '',
           expandedPickerFolders: [],
           pickerLoading:         false,
           pickerSearch:          '',
-          pickerPagination:      { total: 0, page: 1, limit: 30 },
+          pickerTotal:           0,
+          pickerOffset:          0, // files fetched from the list so far
+          pickerLoadingMore:     false,
+          pickerRequest:         0,
           pickerTimer:           null,
           pending:               [],
           activeUuid:            null,
           activeFile:            null,
           activeLoading:         false,
+          leaving:               null, // see mediaHubLeave()
           pickerRoot:            'media-hub',
           uploading:             false,
           uploadCurrent:         0,
@@ -2321,7 +3426,24 @@ window.panel.plugin('kirbycode/media-hub', {
         };
       },
 
+      watch: {
+        // Changed from outside: discarded, reloaded or another language
+        value(value) {
+          this.selected = Array.isArray(value) ? [...value] : [];
+        },
+        languageCode: {
+          immediate: true,
+          handler(code) {
+            this.loadLabels(code);
+          },
+        },
+      },
+
       computed: {
+        // Selected in the Panel's language dropdown
+        languageCode() {
+          return (this.$panel.language && this.$panel.language.code) || '';
+        },
         // Upload target: the folder selected in the sidebar, else the root
         uploadPageApiPath() {
           const parts = [this.pickerRoot, ...this.pickerFolder.split('/').filter(Boolean)];
@@ -2345,25 +3467,35 @@ window.panel.plugin('kirbycode/media-hub', {
         isDragOver() {
           return this.dragDepth > 0;
         },
-        canAdd() {
-          return !this.disabled && (this.multiple || this.selected.length === 0);
-        },
-        allTagNames() {
-          return this.pickerTags.map(t => t.tag);
-        },
-        totalPages() {
-          return Math.max(1, Math.ceil(this.pickerPagination.total / this.pickerPagination.limit));
-        },
       },
 
       methods: {
+        currentLabels() {
+          return this.fieldLabels;
+        },
+
+        // The old texts stay until the new ones are there
+        async loadLabels(code) {
+          let labels = mediaHubFieldLabels[code] || null;
+          if (!labels) {
+            try {
+              labels = await mediaHubLoadFieldLabels(this.$panel.api, code);
+            } catch (e) {
+              // not worth a message: the field works in the account's language
+            }
+            if (code !== this.languageCode) return; // switched again meanwhile
+          }
+          this.fieldLabels = labels;
+          this.labelsReady = true;
+        },
+
         openPicker() {
           this.mode       = 'pick';
           this.pending    = [...this.selected];
           this.activeUuid = null;
           this.activeFile = null;
           this.showPicker = true;
-          this.loadPickerPage(1);
+          return this.loadPicker();
         },
 
         // Jump straight to one selected file's details (no grid)
@@ -2373,14 +3505,17 @@ window.panel.plugin('kirbycode/media-hub', {
           this.loadDetails(item.uuid);
         },
 
-        closePicker() {
+        // Cancels the selection; texts changed in the details are stored
+        async closePicker() {
+          if (!(await this.leaveDetails())) return;
           clearTimeout(this.pickerTimer);
+          this.pickerRequest++; // ignore answers still on their way
+          this.pickerLoading         = false;
+          this.pickerLoadingMore     = false;
           this.showPicker            = false;
           this.pickerSearch          = '';
           this.pickerFolder          = '';
-          this.pickerTag             = '';
           this.pickerItems           = [];
-          this.pickerTags            = [];
           this.pickerFolders         = [];
           this.expandedPickerFolders = [];
           this.activeUuid            = null;
@@ -2389,6 +3524,17 @@ window.panel.plugin('kirbycode/media-hub', {
         },
 
         // ── Upload / drag-and-drop ───────────────────────────────────────
+        // "Upload" next to the field: the picker opens with the new file
+        // selected, so the editor can add the alt text and confirm
+        async onFieldFileInput(e) {
+          const files = this.allowedFiles(Array.from(e.target.files || []));
+          e.target.value = '';
+          if (!files.length || this.uploading) return;
+
+          await this.openPicker(); // also tells where to upload to
+          if (this.showPicker) await this.uploadFiles(files);
+        },
+
         triggerPickerUpload() {
           if (!this.uploading) this.$refs.pickerFileInput.click();
         },
@@ -2398,17 +3544,13 @@ window.panel.plugin('kirbycode/media-hub', {
           e.target.value = '';
         },
 
-        hasFiles(e) {
-          return Array.from(e.dataTransfer?.types || []).includes('Files');
-        },
-
         onPickerDragEnter(e) {
-          if (this.disabled || this.uploading || !this.hasFiles(e)) return;
+          if (this.disabled || this.uploading || !mediaHubHasFiles(e)) return;
           this.dragDepth++;
         },
 
         onPickerDragLeave(e) {
-          if (!this.hasFiles(e)) return;
+          if (!mediaHubHasFiles(e)) return;
           this.dragDepth = Math.max(0, this.dragDepth - 1);
         },
 
@@ -2418,24 +3560,30 @@ window.panel.plugin('kirbycode/media-hub', {
           this.uploadFiles(Array.from(e.dataTransfer?.files || []));
         },
 
-        async uploadFiles(files) {
-          if (!files.length) return;
-
+        // The files this field can take; says which ones it can't
+        allowedFiles(files) {
           // Respect the field's accept option (image/video/audio) before uploading
           if (this.acceptMime) {
             const prefix   = this.accept + '/';
             const rejected = files.filter(f => !(f.type || '').startsWith(prefix));
             files = files.filter(f => (f.type || '').startsWith(prefix));
             if (rejected.length) {
-              this.$panel.notification.error('Only ' + this.accept + ' files are allowed here: ' + rejected.map(f => f.name).join(', '));
+              this.$panel.notification.error(this.mt('picker.only', { type: this.mt('type.' + this.accept), names: rejected.map(f => f.name).join(', ') }));
             }
           }
           if (!this.multiple && files.length > 1) {
-            this.$panel.notification.info('This field takes a single file — only "' + files[0].name + '" was uploaded');
+            this.$panel.notification.info(this.mt('picker.single', { name: files[0].name }));
             files = files.slice(0, 1);
           }
+          return files;
+        },
+
+        async uploadFiles(files) {
+          files = this.allowedFiles(files);
           if (!files.length) return;
 
+          // Closing the picker resets the folder, a running upload keeps its target
+          const target  = this.uploadPageApiPath;
           const apiBase = this.$panel?.urls?.api || window.panel?.urls?.api || '/api';
           this.uploading     = true;
           this.uploadTotal   = files.length;
@@ -2445,7 +3593,7 @@ window.panel.plugin('kirbycode/media-hub', {
           for (const file of files) {
             this.uploadCurrent++;
             try {
-              const created = await mediaHubUploadFile(apiBase, this.uploadPageApiPath, file);
+              const created = await mediaHubUploadFile(apiBase, target, file);
               if (!created || !created.id) continue;
               // Same shape as the picker route's items
               const f = await this.$panel.api.get('media-hub/files/' + this.encodeRef(created.id));
@@ -2456,11 +3604,12 @@ window.panel.plugin('kirbycode/media-hub', {
                 url:      f.url,
                 thumb:    f.thumb,
                 type:     f.type,
-                title:    f.title || f.filename,
+                title:    mediaHubTitle(f),
                 alt:      f.alt,
+                focus:    f.focus || '',
               });
             } catch (e) {
-              this.$panel.notification.error('Upload failed: ' + file.name + (e.message ? ' — ' + e.message : ''));
+              this.fail('error.upload', file.name + (e.message ? ' — ' + e.message : ''));
             }
           }
 
@@ -2469,6 +3618,10 @@ window.panel.plugin('kirbycode/media-hub', {
           this.uploadTotal   = 0;
 
           if (!added.length) return;
+          this.done(this.mtn('uploaded', added.length));
+
+          // Closed meanwhile: the files are in the Media Hub, the field stays as it is
+          if (!this.showPicker || this.mode !== 'pick') return;
 
           // Preselect the new files so the editor can add alt text and confirm
           if (this.multiple) {
@@ -2479,28 +3632,59 @@ window.panel.plugin('kirbycode/media-hub', {
             this.pending = [added[added.length - 1]];
           }
 
-          this.$panel.notification.success(added.length + ' file' + (added.length > 1 ? 's' : '') + ' uploaded');
-          this.loadPickerPage(1);
           this.loadDetails(added[added.length - 1].uuid);
+
+          // Show them first: in a large library they could be far down the list
+          const request = this.pickerRequest + 1;
+          await this.loadPicker();
+          if (request !== this.pickerRequest) return;
+          const isNew = new Set(added.map(f => f.uuid));
+          this.pickerItems = [...added, ...this.pickerItems.filter(f => !isNew.has(f.uuid))];
         },
 
-        async loadPickerPage(page = 1) {
-          this.pickerLoading = true;
+        pickerParams(offset) {
+          const params = new URLSearchParams({ offset, limit: MEDIA_HUB_PICKER_PAGE_SIZE, q: this.pickerSearch });
+          if (this.accept)       params.set('type',   this.accept);
+          if (this.pickerFolder) params.set('folder', this.pickerFolder);
+          return params.toString();
+        },
+
+        async loadPicker() {
+          const request = ++this.pickerRequest; // only the latest answer counts
+          this.pickerLoading     = true;
+          this.pickerLoadingMore = false;
           try {
-            const params = new URLSearchParams({ page, q: this.pickerSearch });
-            if (this.accept)       params.set('type',   this.accept);
-            if (this.pickerFolder) params.set('folder', this.pickerFolder);
-            if (this.pickerTag)    params.set('tag',    this.pickerTag);
-            const res              = await this.$panel.api.get('media-hub/picker?' + params.toString());
-            this.pickerRoot        = res.root       || this.pickerRoot;
-            this.pickerItems       = res.data       || [];
-            this.pickerFolders     = res.folderTree  || [];
-            this.pickerTags        = res.tags        || [];
-            this.pickerPagination  = res.pagination  || { total: 0, page: 1, limit: 30 };
+            const res = await this.$panel.api.get('media-hub/picker?' + this.pickerParams(0));
+            if (request !== this.pickerRequest) return;
+            this.pickerRoot    = res.root       || this.pickerRoot;
+            this.pickerItems   = res.data       || [];
+            this.pickerOffset  = this.pickerItems.length;
+            this.pickerFolders = res.folderTree || [];
+            this.pickerTotal   = res.pagination ? res.pagination.total : this.pickerItems.length;
           } catch (e) {
-            this.$panel.notification.error('Could not load Media Hub files');
+            if (request === this.pickerRequest) this.fail('error.files', e);
           } finally {
-            this.pickerLoading = false;
+            if (request === this.pickerRequest) this.pickerLoading = false;
+          }
+        },
+
+        async loadMorePicker() {
+          if (this.pickerLoading || this.pickerLoadingMore) return;
+          const request = ++this.pickerRequest;
+          this.pickerLoadingMore = true;
+          try {
+            const res = await this.$panel.api.get('media-hub/picker?' + this.pickerParams(this.pickerOffset));
+            if (request !== this.pickerRequest) return;
+            const known = new Set(this.pickerItems.map(f => f.uuid));
+            const files = res.data || [];
+            this.pickerItems.push(...files.filter(f => !known.has(f.uuid)));
+            this.pickerOffset += files.length;
+            // End of the list: the library changed meanwhile, and what is loaded is all there is
+            this.pickerTotal = files.length ? res.pagination.total : this.pickerItems.length;
+          } catch (e) {
+            if (request === this.pickerRequest) this.fail('error.files', e);
+          } finally {
+            if (request === this.pickerRequest) this.pickerLoadingMore = false;
           }
         },
 
@@ -2509,7 +3693,12 @@ window.panel.plugin('kirbycode/media-hub', {
           return encodeURIComponent(uuid).replace(/%2F/g, '+');
         },
 
+        leaveDetails() {
+          return mediaHubLeave(this, this.$refs.metaForm);
+        },
+
         async loadDetails(uuid) {
+          if (!(await this.leaveDetails())) return;
           this.activeUuid    = uuid;
           this.activeFile    = null;
           this.activeLoading = true;
@@ -2519,7 +3708,7 @@ window.panel.plugin('kirbycode/media-hub', {
             if (this.activeUuid === uuid) this.activeFile = res;
           } catch (e) {
             if (this.activeUuid === uuid) {
-              this.$panel.notification.error('Could not load file details');
+              this.fail('error.details');
               this.activeUuid = null;
             }
           } finally {
@@ -2529,14 +3718,7 @@ window.panel.plugin('kirbycode/media-hub', {
 
         setPickerFolder(path) {
           this.pickerFolder = path;
-          this.pickerTag    = '';
-          this.loadPickerPage(1);
-        },
-
-        setPickerTag(tag) {
-          this.pickerTag    = (this.pickerTag === tag) ? '' : tag;
-          this.pickerFolder = '';
-          this.loadPickerPage(1);
+          this.loadPicker();
         },
 
         togglePickerExpand(path) {
@@ -2547,7 +3729,7 @@ window.panel.plugin('kirbycode/media-hub', {
 
         onPickerSearch() {
           clearTimeout(this.pickerTimer);
-          this.pickerTimer = setTimeout(() => this.loadPickerPage(1), 400);
+          this.pickerTimer = setTimeout(() => this.loadPicker(), 400);
         },
 
         isSelected(item) {
@@ -2574,15 +3756,16 @@ window.panel.plugin('kirbycode/media-hub', {
           if (this.activeUuid !== item.uuid) this.loadDetails(item.uuid);
         },
 
-        confirmPicker() {
+        async confirmPicker() {
+          if (!(await this.leaveDetails())) return;
           this.selected = [...this.pending];
-          this.$emit('input', this.selected);
+          this.$emit('input', [...this.selected]);
           this.closePicker();
         },
 
         removeItem(idx) {
           this.selected.splice(idx, 1);
-          this.$emit('input', this.selected);
+          this.$emit('input', [...this.selected]);
         },
 
         // ── Replace ──────────────────────────────────────────────────────
@@ -2598,9 +3781,10 @@ window.panel.plugin('kirbycode/media-hub', {
           const uuid = this.activeUuid;
           this.replacing = true;
           try {
+            if (!(await this.leaveDetails()) || !this.activeFile || this.activeUuid !== uuid) return;
             const apiBase = this.$panel?.urls?.api || window.panel?.urls?.api || '/api';
             const updated = await mediaHubReplaceFile(apiBase, this.activeFile.id, upload);
-            this.$panel.notification.success('File replaced — every page using it now shows the new version');
+            this.done(this.mt('file.replaced'));
             if (this.activeUuid === uuid) this.activeFile = updated;
 
             // Same file:// UUID, so the field value is unchanged (no 'input'
@@ -2610,7 +3794,7 @@ window.panel.plugin('kirbycode/media-hub', {
               filename: updated.filename,
               url:      updated.url,
               thumb:    updated.thumb,
-              title:    updated.title || updated.filename,
+              title:    mediaHubTitle(updated),
               alt:      updated.alt,
             };
             for (const list of [this.pickerItems, this.pending, this.selected]) {
@@ -2618,7 +3802,7 @@ window.panel.plugin('kirbycode/media-hub', {
               if (i > -1) list.splice(i, 1, { ...list[i], ...patch });
             }
           } catch (err) {
-            this.$panel.notification.error('Replace failed: ' + (err.message || String(err)));
+            this.fail('error.replace', err);
           } finally {
             this.replacing = false;
           }
@@ -2628,9 +3812,11 @@ window.panel.plugin('kirbycode/media-hub', {
         // only stores file:// UUIDs, so no 'input' is emitted — editing metadata
         // must not mark the page as changed.
         onSaved(updated) {
-          this.activeFile = { ...this.activeFile, ...updated };
+          if (this.activeFile && this.activeFile.uuid === updated.uuid) {
+            this.activeFile = { ...this.activeFile, ...updated };
+          }
           const ref   = 'file://' + updated.uuid;
-          const patch = { title: updated.title || updated.filename, alt: updated.alt, focus: updated.focus || '' };
+          const patch = { title: mediaHubTitle(updated), alt: updated.alt, focus: updated.focus || '' };
           for (const list of [this.pickerItems, this.pending, this.selected]) {
             const i = list.findIndex(s => s.uuid === ref);
             if (i > -1) list.splice(i, 1, { ...list[i], ...patch });
@@ -2642,30 +3828,51 @@ window.panel.plugin('kirbycode/media-hub', {
         <div class="k-mediahubpicker-field">
           <label class="k-mediahubpicker-label">{{ label }}</label>
 
-          <!-- Selected items list -->
-          <div v-if="selected.length" class="k-mediahubpicker-selected">
-            <div v-for="(item, idx) in selected" :key="item.uuid" class="k-mediahubpicker-item-selected">
-              <img v-if="item.type === 'image' && item.thumb" :src="item.thumb" :alt="item.alt || item.title" :style="{ objectPosition: item.focus || null }" />
-              <svg v-else width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-              <span>{{ item.title || item.filename }}</span>
-              <span v-if="item.type === 'image' && !item.alt" class="k-mediahubpicker-noalt" title="Missing alt text">ALT</span>
-              <button type="button" class="k-mediahubpicker-edit-btn" @click.stop="openEditor(item)" title="Edit metadata">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          <!-- Selected files -->
+          <div v-if="selected.length" :class="['k-mediahubpicker-selected', { 'is-multiple': multiple }]">
+            <div v-for="(item, idx) in selected" :key="item.uuid" class="k-mediahubpicker-card">
+              <button type="button" class="k-mediahubpicker-card-preview" :title="mt('picker.details.show')" @click.stop="openEditor(item)">
+                <img v-if="item.type === 'image' && item.thumb" :src="item.thumb" :alt="item.alt || item.title" />
+                <k-media-hub-video v-else-if="item.type === 'video'" :key="item.url" :src="item.url" badge>
+                  <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                </k-media-hub-video>
+                <k-media-hub-document v-else :key="'doc:' + item.url" :file="item">
+                  <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                </k-media-hub-document>
+                <span v-if="labelsReady && item.type === 'image' && !item.alt" class="k-media-hub-noalt-badge">{{ mt('missingalt.badge') }}</span>
               </button>
-              <button v-if="!disabled" type="button" @click.stop="removeItem(idx)" title="Remove">×</button>
+              <div class="k-mediahubpicker-card-info">
+                <span class="k-mediahubpicker-card-name" :title="item.filename">{{ item.title || item.filename }}</span>
+                <div v-if="!disabled" class="k-mediahubpicker-card-actions" :style="{ visibility: labelsReady ? null : 'hidden' }">
+                  <button type="button" :title="mt('picker.edit.title')" @click.stop="openEditor(item)">{{ mt('edit') }}</button>
+                  <button type="button" class="k-mediahubpicker-card-remove" @click.stop="removeItem(idx)">{{ mt('remove') }}</button>
+                </div>
+              </div>
             </div>
           </div>
 
-          <!-- Open button -->
-          <button
-            v-if="canAdd"
-            type="button"
-            class="k-media-hub-btn k-media-hub-btn--primary"
-            @click.stop="openPicker"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-            {{ selected.length ? (multiple ? 'Add more' : 'Change') : 'Select from Media Hub' }}
-          </button>
+          <!-- Choose or upload: both end in the picker -->
+          <div v-if="!disabled" class="k-mediahubpicker-buttons" :style="{ visibility: labelsReady ? null : 'hidden' }">
+            <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click.stop="openPicker">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+              {{ mt('picker.select') }}
+            </button>
+            <button type="button" class="k-media-hub-btn" :disabled="uploading" @click.stop="$refs.fieldFileInput.click()">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
+              {{ mt('upload') }}
+            </button>
+            <!-- Closing the file dialog fires "cancel", which would also close the drawer around the field -->
+            <input
+              ref="fieldFileInput"
+              type="file"
+              :multiple="multiple"
+              :accept="acceptMime || null"
+              style="display:none"
+              @click.stop
+              @cancel.stop
+              @change.stop="onFieldFileInput"
+            />
+          </div>
 
           <p v-if="help" class="k-mediahubpicker-help">{{ help }}</p>
 
@@ -2674,12 +3881,12 @@ window.panel.plugin('kirbycode/media-hub', {
             <div :class="['k-mediahubpicker-modal', { 'is-edit-only': mode === 'edit', 'has-details': !!activeUuid }]">
 
               <div class="k-mediahubpicker-modal-header">
-                <strong class="k-mediahubpicker-modal-title">{{ mode === 'edit' ? 'Edit file' : 'Media Hub' }}</strong>
+                <strong class="k-mediahubpicker-modal-title">{{ mode === 'edit' ? mt('picker.edit') : 'Media Hub' }}</strong>
                 <input
                   v-if="mode === 'pick'"
                   v-model="pickerSearch"
                   type="text"
-                  placeholder="Search by filename, alt, description…"
+                  :placeholder="mt('search')"
                   class="k-media-hub-input"
                   @input="onPickerSearch"
                 />
@@ -2688,11 +3895,11 @@ window.panel.plugin('kirbycode/media-hub', {
                     type="button"
                     class="k-media-hub-btn k-mediahubpicker-upload-btn"
                     :disabled="uploading"
-                    :title="'Upload to ' + uploadTargetTitle"
+                    :title="mt('picker.upload.to', { name: uploadTargetTitle })"
                     @click="triggerPickerUpload"
                   >
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
-                    Upload
+                    {{ mt('upload') }}
                   </button>
                   <input
                     ref="pickerFileInput"
@@ -2700,10 +3907,11 @@ window.panel.plugin('kirbycode/media-hub', {
                     :multiple="multiple"
                     :accept="acceptMime || null"
                     style="display:none"
+                    @cancel.stop
                     @change="onPickerFileInput"
                   />
                 </template>
-                <button type="button" class="k-media-hub-btn" @click="closePicker" title="Close">×</button>
+                <button type="button" class="k-media-hub-btn" @click="closePicker" :title="mt('close')">×</button>
               </div>
 
               <!-- Whole content area is the drop zone in pick mode (it doesn't
@@ -2717,20 +3925,20 @@ window.panel.plugin('kirbycode/media-hub', {
 
                 <div v-if="isDragOver" class="k-mediahubpicker-dropzone-overlay">
                   <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>
-                  <span>Drop files to upload to <strong>{{ uploadTargetTitle }}</strong></span>
+                  <span>{{ mt('picker.drop', { name: uploadTargetTitle }) }}</span>
                 </div>
 
-                <!-- Left sidebar: folders + tags -->
+                <!-- Left sidebar: folders -->
                 <div v-if="mode === 'pick'" class="k-mediahubpicker-sidebar">
                   <div class="k-mediahubpicker-sb-section">
-                    <div class="k-mediahubpicker-sb-label">Folders</div>
+                    <div class="k-mediahubpicker-sb-label">{{ mt('folders') }}</div>
                     <button
                       type="button"
-                      :class="['k-mediahubpicker-sb-item', { active: pickerFolder === '' && pickerTag === '' }]"
+                      :class="['k-mediahubpicker-sb-item', { active: pickerFolder === '' }]"
                       @click="setPickerFolder('')"
                     >
                       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-                      All Files
+                      {{ mt('allfiles') }}
                     </button>
                     <template v-for="f in pickerFolders">
                       <div :key="f.path" class="k-mediahubpicker-sb-folder-row">
@@ -2758,22 +3966,6 @@ window.panel.plugin('kirbycode/media-hub', {
                       </template>
                     </template>
                   </div>
-
-                  <div v-if="pickerTags.length" class="k-mediahubpicker-sb-section">
-                    <div class="k-mediahubpicker-sb-divider"></div>
-                    <div class="k-mediahubpicker-sb-label">Tags</div>
-                    <button
-                      v-for="t in pickerTags"
-                      :key="t.tag"
-                      type="button"
-                      :class="['k-mediahubpicker-sb-item k-mediahubpicker-sb-item--tag', { active: pickerTag === t.tag }]"
-                      @click="setPickerTag(t.tag)"
-                    >
-                      <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
-                      <span>{{ t.tag }}</span>
-                      <span class="k-mediahubpicker-sb-count">{{ t.count }}</span>
-                    </button>
-                  </div>
                 </div>
 
                 <!-- File grid -->
@@ -2782,7 +3974,7 @@ window.panel.plugin('kirbycode/media-hub', {
                     <div class="k-media-hub-upload-progress">
                       <div class="k-media-hub-upload-spinner"></div>
                       <div class="k-media-hub-upload-label">
-                        Uploading &amp; optimizing {{ uploadCurrent }} of {{ uploadTotal }}…
+                        {{ mt('upload.progress', { current: uploadCurrent, total: uploadTotal }) }}
                       </div>
                       <div class="k-media-hub-upload-bar-wrap">
                         <div
@@ -2803,23 +3995,35 @@ window.panel.plugin('kirbycode/media-hub', {
                       @click="onItemClick(item)"
                     >
                       <div class="k-mediahubpicker-pick-preview">
-                        <img v-if="item.thumb" :src="item.thumb" :alt="item.alt || item.title" :style="{ objectPosition: item.focus || null }" loading="lazy" />
-                        <svg v-else width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                        <img v-if="item.thumb" :src="item.thumb" :alt="item.alt || item.title" loading="lazy" />
+                        <k-media-hub-video v-else-if="item.type === 'video'" :key="item.url" :src="item.url" badge>
+                          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                        </k-media-hub-video>
+                        <k-media-hub-document v-else :key="'doc:' + item.url" :file="item">
+                          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                        </k-media-hub-document>
                       </div>
-                      <span class="k-mediahubpicker-pick-name">{{ item.title || item.filename }}</span>
+                      <span class="k-mediahubpicker-pick-name" :title="item.filename">{{ item.title || item.filename }}</span>
                       <span v-if="isSelected(item)" class="k-mediahubpicker-pick-check">✓</span>
-                      <span v-if="item.type === 'image' && !item.alt" class="k-mediahubpicker-noalt k-mediahubpicker-noalt--card" title="Missing alt text">ALT</span>
+                      <span v-if="item.type === 'image' && !item.alt" class="k-mediahubpicker-noalt k-mediahubpicker-noalt--card" :title="mt('missingalt.badge')">ALT</span>
                       <button
                         type="button"
                         class="k-mediahubpicker-pick-info"
-                        title="Show details"
+                        :title="mt('picker.details.show')"
                         @click.stop="showDetails(item)"
                       >i</button>
                     </div>
                   </div>
-                  <div v-else class="k-media-hub-empty" style="padding:1.5rem;text-align:center;color:var(--color-text-dimmed,#888)">
-                    No files found.
-                    <template v-if="!disabled"><br>Drag files here or click Upload.</template>
+                  <div v-if="!pickerLoading && pickerItems.length && pickerItems.length < pickerTotal" class="k-media-hub-more">
+                    <button type="button" class="k-media-hub-btn" :disabled="pickerLoadingMore" @click="loadMorePicker">
+                      <span v-if="pickerLoadingMore" class="k-media-hub-upload-spinner" aria-hidden="true"></span>
+                      {{ mt('files.more') }}
+                    </button>
+                    <span>{{ mt('files.shown', { shown: pickerItems.length, total: pickerTotal }) }}</span>
+                  </div>
+                  <div v-if="!pickerLoading && !pickerItems.length" class="k-media-hub-empty" style="padding:1.5rem;text-align:center;color:var(--color-text-dimmed,#888)">
+                    {{ mt('files.none') }}
+                    <template v-if="!disabled"><br>{{ mt('picker.empty.hint') }}</template>
                   </div>
                 </div>
 
@@ -2829,16 +4033,22 @@ window.panel.plugin('kirbycode/media-hub', {
                     <div class="k-media-hub-spinner"></div>
                   </div>
                   <template v-else>
-                    <div class="k-mediahubpicker-details-heading">Attachment details</div>
+                    <div class="k-mediahubpicker-details-heading">{{ mt('picker.details') }}</div>
                     <div class="k-mediahubpicker-details-preview">
                       <k-media-hub-focus
                         v-if="activeFile.type === 'image' && (activeFile.thumb || activeFile.url)"
+                        :key="activeFile.uuid"
                         :file="activeFile"
                         :src="activeFile.thumb || activeFile.url"
                         :readonly="activeFile.canUpdate === false"
                         @saved="onSaved"
                       />
-                      <svg v-else width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      <k-media-hub-video v-else-if="activeFile.type === 'video'" :key="activeFile.url" :src="activeFile.url" controls>
+                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      </k-media-hub-video>
+                      <k-media-hub-document v-else :key="'doc:' + activeFile.url" :file="activeFile" full>
+                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      </k-media-hub-document>
                     </div>
                     <div class="k-mediahubpicker-details-file">
                       <strong :title="activeFile.filename">{{ activeFile.filename }}</strong>
@@ -2846,30 +4056,32 @@ window.panel.plugin('kirbycode/media-hub', {
                         {{ activeFile.niceSize }} · {{ (activeFile.extension || '').toUpperCase() }}
                         <template v-if="activeFile.width && activeFile.height"> · {{ activeFile.width }}×{{ activeFile.height }}</template>
                       </span>
-                      <a :href="activeFile.url" target="_blank" rel="noopener">Open original ↗</a>
+                      <a :href="activeFile.url" target="_blank" rel="noopener">{{ mt('picker.original') }} ↗</a>
                     </div>
                     <div v-if="activeFile.canReplace" class="k-media-hub-replace">
                       <button
                         type="button"
                         class="k-media-hub-btn k-media-hub-btn--outlined k-media-hub-btn--full"
                         :disabled="replacing"
-                        title="Upload a new version — every page using this file updates"
+                        :title="mt('file.replace.title')"
                         @click="pickReplacement"
                       >
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                        {{ replacing ? 'Replacing…' : 'Replace file' }}
+                        {{ replacing ? mt('file.replacing') : mt('file.replace') }}
                       </button>
                       <input
                         ref="replaceInput"
                         type="file"
                         :accept="replaceAccept || null"
                         style="display:none"
+                        @cancel.stop
                         @change="onReplacementChosen"
                       />
                     </div>
                     <k-media-hub-meta-form
+                      ref="metaForm"
+                      :key="activeFile.uuid + ':' + languageCode"
                       :file="activeFile"
-                      :all-tags="allTagNames"
                       :readonly="activeFile.canUpdate === false"
                       @saved="onSaved"
                     />
@@ -2880,30 +4092,15 @@ window.panel.plugin('kirbycode/media-hub', {
 
               <div class="k-mediahubpicker-modal-footer">
                 <template v-if="mode === 'pick'">
-                  <div v-if="pickerPagination.total > pickerPagination.limit" class="k-mediahubpicker-pagination">
-                    <button
-                      type="button"
-                      class="k-media-hub-btn"
-                      :disabled="pickerPagination.page <= 1"
-                      @click="loadPickerPage(pickerPagination.page - 1)"
-                    >←</button>
-                    <span>{{ pickerPagination.page }} / {{ totalPages }}</span>
-                    <button
-                      type="button"
-                      class="k-media-hub-btn"
-                      :disabled="pickerPagination.page >= totalPages"
-                      @click="loadPickerPage(pickerPagination.page + 1)"
-                    >→</button>
-                  </div>
                   <div class="k-mediahubpicker-modal-actions">
-                    <button type="button" class="k-media-hub-btn" @click="closePicker">Cancel</button>
+                    <button type="button" class="k-media-hub-btn" @click="closePicker">{{ mt('cancel') }}</button>
                     <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" :disabled="uploading" @click="confirmPicker">
-                      Confirm{{ pending.length ? ' (' + pending.length + ')' : '' }}
+                      {{ mt('picker.confirm') }}{{ pending.length ? ' (' + pending.length + ')' : '' }}
                     </button>
                   </div>
                 </template>
                 <div v-else class="k-mediahubpicker-modal-actions">
-                  <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click="closePicker">Done</button>
+                  <button type="button" class="k-media-hub-btn k-media-hub-btn--primary" @click="closePicker">{{ mt('done') }}</button>
                 </div>
               </div>
 
@@ -2915,6 +4112,7 @@ window.panel.plugin('kirbycode/media-hub', {
 
     // ── License status page ────────────────────────────────────────────────
     'k-media-hub-license-view': {
+      mixins: [mediaHubTexts],
       props: {
         apiUrl:          { type: String,  required: true },
         status:          { type: Object,  required: true },
@@ -2937,25 +4135,21 @@ window.panel.plugin('kirbycode/media-hub', {
         },
         hubUrl()  { return this.panelUrl + '/media-hub'; },
         fmtDate() {
-          return (ts) => ts ? new Date(ts * 1000).toLocaleString() : null;
+          return (ts) => ts ? new Date(ts * 1000).toLocaleString(this.mt('locale')) : null;
         },
         nextCheckDate() {
           if (!this.current.cachedAt) return null;
-          return new Date((this.current.cachedAt + 7 * 24 * 3600) * 1000).toLocaleString();
+          return new Date((this.current.cachedAt + 7 * 24 * 3600) * 1000).toLocaleString(this.mt('locale'));
         },
         proFeatures() {
           return [
-            { label: '2-level subfolders',            pro: true  },
-            { label: 'Tags & tag cloud',              pro: true  },
-            { label: 'Delete tag globally',           pro: true  },
-            { label: 'Smart filters (date/user/size)',pro: true  },
-            { label: 'Rename file',                   pro: true  },
-            { label: 'Bulk delete / move / rename / tag', pro: true },
-            { label: 'Duplicate detection',           pro: true  },
-            { label: 'Auto WebP conversion on upload',pro: true  },
-            { label: 'In-place image compression',    pro: true  },
-            { label: 'Re-optimize button',            pro: true  },
-            { label: 'Upload progress indicator',     pro: true  },
+            this.mt('pro.feature.subfolders'),
+            this.mt('pro.feature.rename'),
+            this.mt('pro.feature.bulk'),
+            this.mt('duplicates.title'),
+            this.mt('pro.feature.webp'),
+            this.mt('pro.feature.compress'),
+            this.mt('pro.feature.progress'),
           ];
         },
       },
@@ -2966,15 +4160,15 @@ window.panel.plugin('kirbycode/media-hub', {
           try {
             this.current = await this.$panel.api.post('media-hub/license/recheck', {});
             const msg = this.current.isPro
-              ? 'License verified — Pro Smart is active!'
+              ? this.mt('license.ok')
               : this.current.hasKey
-                ? 'License key not recognized. Check the key and try again.'
-                : 'No license key configured.';
+                ? this.mt('license.unknown')
+                : this.mt('license.missing');
             this.current.isPro
               ? this.$panel.notification.success(msg)
               : this.$panel.notification.error(msg);
           } catch (e) {
-            this.$panel.notification.error('Recheck failed: ' + (e.message || e));
+            this.fail('error.license', e);
           } finally {
             this.rechecking = false;
           }
@@ -2988,14 +4182,14 @@ window.panel.plugin('kirbycode/media-hub', {
           <!-- Topbar -->
           <div class="k-media-hub-topbar">
             <div class="k-media-hub-breadcrumb">
-              <a :href="panelUrl" title="Back to Panel">
+              <a :href="panelUrl" :title="mt('backtopanel')">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
                 Panel
               </a>
               <span class="k-media-hub-breadcrumb-sep">/</span>
               <a :href="hubUrl" class="k-media-hub-breadcrumb-link">Media Hub</a>
               <span class="k-media-hub-breadcrumb-sep">/</span>
-              <span class="k-media-hub-breadcrumb-current">License</span>
+              <span class="k-media-hub-breadcrumb-current">{{ mt('license') }}</span>
             </div>
           </div>
 
@@ -3005,9 +4199,9 @@ window.panel.plugin('kirbycode/media-hub', {
             <div v-if="updateAvailable" class="k-media-hub-update-notice">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
               <div>
-                <strong>Update available — v{{ latestVersion }}</strong>
-                <p>Run <code>composer update kirbycode/media-hub-pro</code> to upgrade.</p>
-                <a href="https://packagist.org/packages/kirbycode/media-hub-pro" target="_blank" rel="noopener">View on Packagist →</a>
+                <strong>{{ mt('update.available', { version: latestVersion }) }}</strong>
+                <p>{{ mt('update.command') }} <code>composer update kirbycode/media-hub-pro</code></p>
+                <a href="https://packagist.org/packages/kirbycode/media-hub-pro" target="_blank" rel="noopener">{{ mt('update.changelog') }} →</a>
               </div>
             </div>
 
@@ -3016,7 +4210,7 @@ window.panel.plugin('kirbycode/media-hub', {
               <div class="k-media-hub-license-status-row">
                 <span :class="['k-media-hub-license-dot', current.isPro ? 'is-active' : 'is-inactive']"></span>
                 <strong class="k-media-hub-license-status-label">
-                  {{ current.isPro ? 'Pro Smart — Active' : current.hasKey ? 'Key not valid' : 'Free Version' }}
+                  {{ current.isPro ? mt('license.active') : current.hasKey ? mt('license.invalid') : mt('license.free') }}
                 </strong>
               </div>
 
@@ -3024,15 +4218,15 @@ window.panel.plugin('kirbycode/media-hub', {
 
               <div class="k-media-hub-license-meta-rows">
                 <div v-if="fmtDate(current.cachedAt)" class="k-media-hub-license-meta-row">
-                  <span>Last validated</span>
+                  <span>{{ mt('license.validated') }}</span>
                   <span>{{ fmtDate(current.cachedAt) }}</span>
                 </div>
                 <div v-if="current.isPro && nextCheckDate" class="k-media-hub-license-meta-row">
-                  <span>Next re-check</span>
+                  <span>{{ mt('license.next') }}</span>
                   <span>{{ nextCheckDate }}</span>
                 </div>
                 <div v-if="current.graceUntil && !current.cacheValid" class="k-media-hub-license-meta-row k-media-hub-license-grace">
-                  <span>Grace period until</span>
+                  <span>{{ mt('license.grace') }}</span>
                   <span>{{ fmtDate(current.graceUntil) }}</span>
                 </div>
               </div>
@@ -3044,7 +4238,7 @@ window.panel.plugin('kirbycode/media-hub', {
                   @click="recheck"
                 >
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-                  {{ rechecking ? 'Checking…' : 'Re-check License Now' }}
+                  {{ rechecking ? mt('checking') : mt('license.recheck') }}
                 </button>
                 <a
                   v-if="!current.isPro"
@@ -3052,30 +4246,30 @@ window.panel.plugin('kirbycode/media-hub', {
                   target="_blank"
                   class="k-media-hub-btn"
                 >
-                  Get Pro Smart — €40 →
+                  {{ mt('pro.get') }} →
                 </a>
               </div>
             </div>
 
             <!-- Setup instructions (when no key) -->
             <div v-if="!current.hasKey" class="k-media-hub-license-instructions">
-              <h3>How to activate Pro Smart</h3>
+              <h3>{{ mt('license.how') }}</h3>
               <ol>
-                <li>Purchase your license at <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank">kirbycode.com/kirby-media-hub</a>.</li>
-                <li>Add the key to your site's <code>config/config.php</code>:</li>
+                <li>{{ mt('license.how.buy') }} <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank">kirbycode.com/kirby-media-hub</a></li>
+                <li>{{ mt('license.how.config') }} <code>site/config/config.php</code></li>
               </ol>
               <pre class="k-media-hub-license-code">'kirbycode.media-hub.license' => 'MHPRO-XXXX-XXXX-XXXX-XXXX',</pre>
-              <p>Then click <strong>Re-check License Now</strong> above to verify instantly.</p>
+              <p>{{ mt('license.how.check') }}</p>
             </div>
 
             <!-- Pro features checklist -->
             <div class="k-media-hub-license-features">
-              <h3>{{ current.isPro ? 'Your Pro Smart features' : 'What you get with Pro Smart' }}</h3>
+              <h3>{{ current.isPro ? mt('license.features') : mt('license.features.free') }}</h3>
               <ul class="k-media-hub-license-feature-list">
-                <li v-for="f in proFeatures" :key="f.label" :class="current.isPro ? 'is-active' : 'is-locked'">
+                <li v-for="(feature, i) in proFeatures" :key="i" :class="current.isPro ? 'is-active' : 'is-locked'">
                   <svg v-if="current.isPro" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
                   <svg v-else width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-                  {{ f.label }}
+                  {{ feature }}
                 </li>
               </ul>
             </div>
@@ -3088,6 +4282,7 @@ window.panel.plugin('kirbycode/media-hub', {
 
     // ── Pro upgrade notice ─────────────────────────────────────────────────
     'k-media-hub-upgrade': {
+      mixins: [mediaHubTexts],
       props: {
         feature: { type: String, required: true },
         compact: { type: Boolean, default: false },
@@ -3106,7 +4301,7 @@ window.panel.plugin('kirbycode/media-hub', {
             <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
             <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
           </svg>
-          <strong>{{ feature }}</strong> requires
+          <strong>{{ feature }}</strong> {{ mt('pro.only') }}
           <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank">Media Hub Pro →</a>
         </div>
       `,

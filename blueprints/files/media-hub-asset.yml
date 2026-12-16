@@ -41,53 +41,49 @@ accept:
 
 fields:
   title:
-    label: Title
+    label: kirbycode.media-hub.meta.title
     type: text
     width: 1/2
 
   alt:
-    label: Alt Text
+    label: kirbycode.media-hub.meta.alt
     type: text
     width: 1/2
-    help: Describe the image for accessibility and SEO.
+    help: kirbycode.media-hub.meta.alt.help
 
   description:
-    label: Description
+    label: kirbycode.media-hub.meta.description
     type: textarea
     size: small
 
   copyright:
-    label: Copyright / License
+    label: kirbycode.media-hub.meta.copyright
     type: text
     width: 1/2
 
   photographer:
-    label: Photographer / Author
+    label: kirbycode.media-hub.meta.photographer
     type: text
     width: 1/2
 
   aigenerated:
-    label: AI-Generated
+    label: kirbycode.media-hub.files.ai
     type: toggle
+    translate: false
     text:
-      - 'No'
-      - 'Yes'
+      - kirbycode.media-hub.meta.no
+      - kirbycode.media-hub.meta.yes
     default: false
     width: 1/2
 
   uploaddate:
-    label: Upload Date
+    label: kirbycode.media-hub.meta.uploaddate
     type: date
     default: today
     width: 1/2
 
-  tags:
-    label: Tags
-    type: text
-    width: 1/1
-
   uploadedby:
-    label: Uploaded By
+    label: kirbycode.media-hub.meta.uploadedby
     type: text
     width: 1/2
     disabled: true

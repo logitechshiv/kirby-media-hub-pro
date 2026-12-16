@@ -10,6 +10,10 @@ if (!class_exists(\Kirbycode\MediaHub\Licensing\LicenseManager::class)) {
     require_once __DIR__ . '/src/Licensing/LicenseManager.php';
     require_once __DIR__ . '/src/Licensing/UpdateChecker.php';
     require_once __DIR__ . '/src/Api/Helpers.php';
+    if (!class_exists('Kirby\\Form\\FieldClass')) {
+        require_once __DIR__ . '/src/Fields/MediaHubPickerField.php';        // Kirby 6+
+    }
+    // Kirby 4/5: uses array-based mediahubpicker.php — no class to require
 }
 
 App::plugin(
@@ -45,36 +49,12 @@ App::plugin(
                             $root   = $kirby->page($slug);
                             $apiUrl = $kirby->url('api') . '/media-hub';
 
-                            $folders = [];
-                            if ($root) {
-                                foreach ($root->children()->listed() as $p) {
-                                    $childList = [];
-                                    foreach ($p->children()->listed() as $c) {
-                                        $childList[] = [
-                                            'id'        => $c->id(),
-                                            'slug'      => $c->slug(),
-                                            'path'      => $p->slug() . '/' . $c->slug(),
-                                            'title'     => $c->title()->value(),
-                                            'fileCount' => $c->files()->count(),
-                                            'children'  => [],
-                                        ];
-                                    }
-                                    $folders[] = [
-                                        'id'        => $p->id(),
-                                        'slug'      => $p->slug(),
-                                        'path'      => $p->slug(),
-                                        'title'     => $p->title()->value(),
-                                        'fileCount' => $p->files()->count(),
-                                        'children'  => $childList,
-                                    ];
-                                }
-                            }
-
                             return [
                                 'component' => 'k-media-hub-view',
                                 'title'     => 'Media Hub',
                                 'props'     => [
-                                    'folders'       => $folders,
+                                    'labels'        => \Kirbycode\MediaHub\Api\Helpers::labels(),
+                                    'folders'       => \Kirbycode\MediaHub\Api\Helpers::folderTree($root),
                                     'currentFolder' => null,
                                     'apiUrl'        => $apiUrl,
                                     'uploadApiBase' => 'pages/' . $slug,
@@ -82,6 +62,7 @@ App::plugin(
                                     'isAdmin'         => $kirby->user() ? $kirby->user()->isAdmin() : false,
                                     'canDelete'       => \Kirbycode\MediaHub\Api\Helpers::canDeleteFiles(),
                                     'canRenameFolders' => \Kirbycode\MediaHub\Api\Helpers::canRenameFolders(),
+                                    'canMoveFolders'   => \Kirbycode\MediaHub\Api\Helpers::canMoveFolders(),
                                     'updateAvailable' => ($updateLatest = \Kirbycode\MediaHub\Licensing\UpdateChecker::latestVersion()) !== null,
                                     'latestVersion'   => $updateLatest ?? '',
                                 ],
@@ -97,8 +78,9 @@ App::plugin(
                             $apiUrl = $kirby->url('api') . '/media-hub';
                             return [
                                 'component' => 'k-media-hub-license-view',
-                                'title'     => 'Media Hub — License',
+                                'title'     => 'Media Hub — ' . \Kirbycode\MediaHub\Api\Helpers::t('license'),
                                 'props'     => [
+                                    'labels'          => \Kirbycode\MediaHub\Api\Helpers::labels(),
                                     'apiUrl'          => $apiUrl,
                                     'status'          => \Kirbycode\MediaHub\Licensing\LicenseManager::getStatus(),
                                     'updateAvailable' => ($updateLatest = \Kirbycode\MediaHub\Licensing\UpdateChecker::latestVersion()) !== null,
@@ -122,36 +104,12 @@ App::plugin(
                             $folderPath = $folder ? $folderPath : null;
                             $apiUrl = $kirby->url('api') . '/media-hub';
 
-                            $folders = [];
-                            if ($root) {
-                                foreach ($root->children()->listed() as $p) {
-                                    $childList = [];
-                                    foreach ($p->children()->listed() as $c) {
-                                        $childList[] = [
-                                            'id'        => $c->id(),
-                                            'slug'      => $c->slug(),
-                                            'path'      => $p->slug() . '/' . $c->slug(),
-                                            'title'     => $c->title()->value(),
-                                            'fileCount' => $c->files()->count(),
-                                            'children'  => [],
-                                        ];
-                                    }
-                                    $folders[] = [
-                                        'id'        => $p->id(),
-                                        'slug'      => $p->slug(),
-                                        'path'      => $p->slug(),
-                                        'title'     => $p->title()->value(),
-                                        'fileCount' => $p->files()->count(),
-                                        'children'  => $childList,
-                                    ];
-                                }
-                            }
-
                             return [
                                 'component' => 'k-media-hub-view',
-                                'title'     => $folder ? $folder->title()->value() : 'Media Hub',
+                                'title'     => $folder ? \Kirbycode\MediaHub\Api\Helpers::folderTitle($folder) : 'Media Hub',
                                 'props'     => [
-                                    'folders'       => $folders,
+                                    'labels'        => \Kirbycode\MediaHub\Api\Helpers::labels(),
+                                    'folders'       => \Kirbycode\MediaHub\Api\Helpers::folderTree($root),
                                     'currentFolder' => $folderPath,
                                     'apiUrl'        => $apiUrl,
                                     // Always the root: the view appends the active folder itself
@@ -160,6 +118,7 @@ App::plugin(
                                     'isAdmin'         => $kirby->user() ? $kirby->user()->isAdmin() : false,
                                     'canDelete'       => \Kirbycode\MediaHub\Api\Helpers::canDeleteFiles(),
                                     'canRenameFolders' => \Kirbycode\MediaHub\Api\Helpers::canRenameFolders(),
+                                    'canMoveFolders'   => \Kirbycode\MediaHub\Api\Helpers::canMoveFolders(),
                                     'updateAvailable' => ($updateLatest = \Kirbycode\MediaHub\Licensing\UpdateChecker::latestVersion()) !== null,
                                     'latestVersion'   => $updateLatest ?? '',
                                 ],
@@ -179,7 +138,9 @@ App::plugin(
 
     // ── Custom field type ───────────────────────────────────────────────────
     'fields' => [
-        'mediahubpicker' => require __DIR__ . '/src/Fields/mediahubpicker.php',
+        'mediahubpicker' => class_exists('Kirby\\Form\\FieldClass')
+            ? require __DIR__ . '/src/Fields/mediahubpicker.php'    // Kirby 4/5: array-based
+            : \Kirbycode\MediaHub\Fields\MediaHubPickerField::class, // Kirby 6+: class-based
     ],
 
     // ── Focus point helpers for templates ───────────────────────────────────
@@ -194,6 +155,19 @@ App::plugin(
         'focusStyle' => function (): string {
             return \Kirbycode\MediaHub\Focus\FocusPoint::style($this);
         },
+    ],
+
+    // ── Translations ────────────────────────────────────────────────────────
+    // The view and the picker field show them in the language of the Panel's
+    // language dropdown, see Helpers::labels().
+    'translations' => [
+        'de'     => require __DIR__ . '/translations/de.php',
+        'en'     => require __DIR__ . '/translations/en.php',
+        'es'     => $spanish = require __DIR__ . '/translations/es.php',
+        'es_ES'  => $spanish, // Kirby's own codes for a Spanish Panel
+        'es_419' => $spanish,
+        'fr'     => require __DIR__ . '/translations/fr.php',
+        'it'     => require __DIR__ . '/translations/it.php',
     ],
 
     // ── Snippets ────────────────────────────────────────────────────────────
@@ -260,7 +234,7 @@ App::plugin(
                 // non-critical — don't break the upload if this fails
             }
 
-            // Convert to WebP and compress — V2 Pro feature
+            // Convert to WebP and compress — Pro feature
             if (\Kirbycode\MediaHub\Licensing\LicenseManager::isPro()) {
                 try {
                     $result = \Kirbycode\MediaHub\Optimization\MediaOptimizer::optimizeOnUpload($working);

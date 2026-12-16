@@ -19,6 +19,23 @@ if (!class_exists(Helpers::class)) {
  */
 $routes = [
 
+    // ── Where the libraries for document previews are ───────────────────────
+    // Loaded by the browser only when a document comes into view
+    [
+        'pattern' => 'media-hub/previews',
+        'method'  => 'GET',
+        'auth'    => true,
+        'action'  => function () {
+            $plugin = App::plugin('kirbycode/media-hub');
+            return array_map(fn (string $file) => $plugin->asset('preview/' . $file)?->url(), [
+                'pdf'       => 'pdf.min.js',
+                'pdfWorker' => 'pdf.worker.min.js',
+                'zip'       => 'jszip.min.js',
+                'docx'      => 'docx-preview.min.js',
+            ]);
+        },
+    ],
+
     // ── License status ──────────────────────────────────────────────────────
     [
         'pattern' => 'media-hub/license/status',
@@ -60,8 +77,10 @@ $routes = [
             $folder  = $request->get('folder');
             $query   = trim((string) $request->get('q', ''));
             $type    = (string) $request->get('type', '');
+            // "Load more" asks by offset; `page` is still supported
+            $limit   = min(1000, max(1, (int) $request->get('limit', 40)));
             $page    = max(1, (int) $request->get('page', 1));
-            $limit   = 40;
+            $offset  = max(0, (int) $request->get('offset', ($page - 1) * $limit));
 
             $tag        = trim((string) $request->get('tag', ''));
             $dateFrom   = trim((string) $request->get('dateFrom', ''));
@@ -69,6 +88,12 @@ $routes = [
             $uploadedBy = trim((string) $request->get('uploadedBy', ''));
             $minSize    = (int) $request->get('minSize', 0);
             $maxSize    = (int) $request->get('maxSize', 0);
+            $check      = (string) $request->get('check', ''); // 'unused' | 'missing-alt'
+            $sort       = (string) $request->get('sort', '');  // see Helpers::sortFiles()
+            $desc       = $request->get('dir') === 'desc';
+            $details    = (bool) $request->get('details', false); // dimensions and usage
+            // Counting reads every page, so only if something needs it
+            $usage      = $details || $sort === 'usage' || $check === 'unused' ? Helpers::usageCounts($slug) : [];
 
             $root = $kirby->page($slug);
             if (!$root) {
@@ -91,14 +116,14 @@ $routes = [
                 }
             } else {
                 // All files: root-level + every subfolder
-                foreach ($root->files() as $f) {
-                    $allFiles[] = $f;
-                }
-                foreach ($root->index() as $child) {
-                    foreach ($child->files() as $f) {
-                        $allFiles[] = $f;
-                    }
-                }
+                $allFiles = Helpers::hubFiles($root);
+            }
+
+            // Checks — same helpers as the counts in media-hub/stats/unused
+            if ($check === 'unused') {
+                $allFiles = array_values(array_filter($allFiles, fn ($f) => !isset($usage[$f->uuid()->id()])));
+            } elseif ($check === 'missing-alt') {
+                $allFiles = array_values(array_filter($allFiles, fn ($f) => Helpers::isAltMissing($f)));
             }
 
             // Type filter
@@ -146,27 +171,22 @@ $routes = [
 
             // Search filter (filename, title, alt, description, copyright, photographer)
             if ($query !== '') {
-                $q        = mb_strtolower($query);
-                $allFiles = array_values(array_filter($allFiles, function ($f) use ($q) {
-                    return str_contains(mb_strtolower($f->filename()), $q)
-                        || str_contains(mb_strtolower((string) $f->content()->get('title')->value()), $q)
-                        || str_contains(mb_strtolower((string) $f->content()->get('alt')->value()), $q)
-                        || str_contains(mb_strtolower((string) $f->content()->get('description')->value()), $q)
-                        || str_contains(mb_strtolower((string) $f->content()->get('copyright')->value()), $q)
-                        || str_contains(mb_strtolower((string) $f->content()->get('photographer')->value()), $q);
-                }));
+                $allFiles = array_values(array_filter($allFiles, fn ($f) => Helpers::matchesSearch($f, $query)));
             }
 
-            // Sort by filename
-            usort($allFiles, fn ($a, $b) => strcmp($a->filename(), $b->filename()));
+            $allFiles = Helpers::sortFiles($allFiles, $sort, $desc, $usage);
 
-            $total  = count($allFiles);
-            $offset = ($page - 1) * $limit;
-            $slice  = array_slice($allFiles, $offset, $limit);
+            $total = count($allFiles);
+            $slice = array_slice($allFiles, $offset, $limit);
 
             $data = [];
             foreach ($slice as $file) {
-                $data[] = Helpers::serializeFile($file);
+                $item = Helpers::serializeFile($file);
+                if ($details) {
+                    $item['usageCount'] = $usage[$file->uuid()->id()] ?? 0;
+                    $item += Helpers::dimensions($file);
+                }
+                $data[] = $item;
             }
 
             return [
@@ -211,7 +231,7 @@ $routes = [
             // Anyone whose Kirby role may update files can edit metadata
             // (lets editors fix alt/captions from the page picker)
             if ($file->permissions()->can('update') !== true) {
-                return \Kirby\Http\Response::json(['status' => 'error', 'message' => 'You are not allowed to edit this file'], 403);
+                return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.file.edit')], 403);
             }
 
             $body    = $kirby->request()->body()->toArray();
@@ -222,9 +242,6 @@ $routes = [
                 if (array_key_exists($field, $body) && is_scalar($body[$field])) {
                     $content[$field] = (string) $body[$field];
                 }
-            }
-            if (array_key_exists('aigenerated', $body)) {
-                $content['aigenerated'] = filter_var($body['aigenerated'], FILTER_VALIDATE_BOOLEAN) ? 'true' : 'false';
             }
 
             // Same "X% Y%" format as Kirby's own focus field, so crop() uses it
@@ -237,21 +254,100 @@ $routes = [
                     $y = round(min(100, max(0, (float) $m[2])), 1);
                     $content['focus'] = $x . '% ' . $y . '%';
                 } else {
-                    return \Kirby\Http\Response::json(['status' => 'error', 'message' => 'Invalid focus point'], 400);
+                    return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.focus')], 400);
                 }
             }
 
+            $code   = Helpers::languageCode();
+            $hadAlt = array_key_exists('alt', $file->version('latest')->read($code) ?? []);
+
             try {
                 // Runs as the current user so Kirby's own file rules apply
-                $file->update($content);
+                if (array_key_exists('aigenerated', $body)) {
+                    $file = Helpers::setAiGenerated($file, filter_var($body['aigenerated'], FILTER_VALIDATE_BOOLEAN));
+                }
+                // Nothing else to save: don't create a translation for it
+                if ($content !== []) {
+                    $file = $file->update($content);
+                }
+
+                // Kirby writes the merged content when it creates a translation, which
+                // stores the default language's alt text as if it were translated.
+                // Take it out again, so it stays a fallback and counts as missing.
+                if (!$hadAlt && !array_key_exists('alt', $content)) {
+                    $latest = $file->version('latest');
+                    $fields = $latest->read($code) ?? [];
+                    if (array_key_exists('alt', $fields)) {
+                        unset($fields['alt']);
+                        $latest->replace($fields, $code);
+                    }
+                }
             } catch (\Kirby\Exception\PermissionException $e) {
-                return \Kirby\Http\Response::json(['status' => 'error', 'message' => 'You are not allowed to edit this file'], 403);
+                return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.file.edit')], 403);
             } catch (\Throwable $e) {
                 error_log('[MediaHub] file update failed: ' . $e->getMessage());
-                return \Kirby\Http\Response::json(['status' => 'error', 'message' => 'Operation failed.'], 400);
+                return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.failed')], 400);
+            }
+
+            if (isset($content['alt'])) {
+                Helpers::syncAltDraft($file, $content['alt']);
             }
 
             return ['status' => 'ok'];
+        },
+    ],
+
+    // ── 3b. AI suggestion for the alt text (returns text, saves nothing) ────
+    [
+        'pattern' => 'media-hub/files/(:any)/suggest-alt',
+        'method'  => 'POST',
+        'auth'    => true,
+        'action'  => function (string $encodedId) {
+            $kirby = App::instance();
+            $slug  = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
+            $id    = str_replace('+', '/', rawurldecode($encodedId));
+            $file  = Helpers::loadScopedFile($id, $slug);
+            if ($file instanceof \Kirby\Http\Response) return $file;
+
+            if (!Helpers::can($file, 'update')) {
+                return Helpers::forbidden(Helpers::t('msg.file.edit'));
+            }
+
+            $error = fn (string $key, int $code) => \Kirby\Http\Response::json(
+                ['status' => 'error', 'message' => Helpers::t('suggest.' . $key)],
+                $code
+            );
+
+            if (!Helpers::canSuggestAlt($file)) {
+                return $error('unavailable', 400);
+            }
+
+            try {
+                // Provider, model, prompt and length come from the alter plugin's options
+                $config   = \Medienbaecker\Alter\Generator::apiConfig();
+                $provider = \Medienbaecker\Alter\Provider::create($config);
+
+                if ($provider->requiresKey() && !$provider->hasKey()) {
+                    return $error('nokey', 400);
+                }
+
+                $generator = new \Medienbaecker\Alter\Generator($config + [
+                    'prompt'    => $kirby->option('medienbaecker.alter.prompt'),
+                    'maxLength' => $kirby->option('medienbaecker.alter.maxLength', false),
+                ]);
+                $language = $kirby->language()?->name() ?? $kirby->option('medienbaecker.alter.language');
+                $alt      = $generator->generateAltTextBatch(['alt' => $file], $language, 1)['alt'];
+
+                if ($alt instanceof \Throwable) {
+                    throw $alt;
+                }
+            } catch (\Throwable $e) {
+                // Provider messages can contain parts of the API key — log only
+                error_log('[MediaHub] alt suggestion failed: ' . $e->getMessage());
+                return $error('failed', 502);
+            }
+
+            return ['status' => 'ok', 'alt' => trim($alt)];
         },
     ],
 
@@ -270,14 +366,14 @@ $routes = [
             // Honour the user's real permissions (role + file blueprint), plus
             // any role restriction from `kirbycode.media-hub.delete-roles`.
             if (!Helpers::canDeleteFile($file)) {
-                return Helpers::forbidden('You are not allowed to delete this file');
+                return Helpers::forbidden(Helpers::t('msg.file.delete'));
             }
 
             try {
                 $file->delete();
             } catch (\Throwable $e) {
                 error_log('[MediaHub] file delete failed: ' . $e->getMessage());
-                return \Kirby\Http\Response::json(['status' => 'error', 'message' => 'Operation failed.'], 500);
+                return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.failed')], 500);
             }
 
             return ['status' => 'ok'];
@@ -300,7 +396,7 @@ $routes = [
             // Checked before the upload is processed — Kirby 5.1's Api::upload()
             // has no preflight hook. Kirby re-checks inside File::replace().
             if (!Helpers::can($file, 'replace')) {
-                return Helpers::forbidden('You are not allowed to replace this file');
+                return Helpers::forbidden(Helpers::t('msg.file.replace'));
             }
 
             // Kirby's own upload handling (error codes, tmp files, chunking).
@@ -327,7 +423,7 @@ $routes = [
             if ($file instanceof \Kirby\Http\Response) return $file;
 
             if (!Helpers::canRenameFile($file)) {
-                return Helpers::forbidden('You are not allowed to rename this file');
+                return Helpers::forbidden(Helpers::t('msg.file.rename'));
             }
 
             // Same sanitising as bulk rename, so both produce identical names.
@@ -335,7 +431,7 @@ $routes = [
             $name = Str::slug(trim((string) $kirby->request()->get('name', '')));
 
             if ($name === '') {
-                return ['status' => 'error', 'message' => 'Please enter a file name'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.file.name')];
             }
 
             // Nothing to do — return the file unchanged rather than writing
@@ -350,10 +446,10 @@ $routes = [
             } catch (\Kirby\Exception\DuplicateException | \Kirby\Exception\LogicException $e) {
                 // FileRules refuses a name already taken in this folder; LogicException
                 // is the deeper guard in FileActions against overwriting on disk
-                return ['status' => 'error', 'message' => 'A file named "' . $name . '.' . $file->extension() . '" already exists in this folder'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.file.exists', ['name' => $name . '.' . $file->extension()])];
             } catch (\Throwable $e) {
                 error_log('[MediaHub] rename failed for ' . $file->filename() . ': ' . $e->getMessage());
-                return \Kirby\Http\Response::json(['status' => 'error', 'message' => 'Operation failed.'], 500);
+                return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.failed')], 500);
             }
 
             return Helpers::serializeFile($renamed, true);
@@ -392,34 +488,7 @@ $routes = [
             $slug  = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
             $root  = $kirby->page($slug);
 
-            if (!$root) {
-                return ['data' => []];
-            }
-
-            $data = [];
-            foreach ($root->children()->listed() as $p) {
-                $children = [];
-                foreach ($p->children()->listed() as $c) {
-                    $children[] = [
-                        'id'        => $c->id(),
-                        'slug'      => $c->slug(),
-                        'path'      => $p->slug() . '/' . $c->slug(),
-                        'title'     => $c->title()->value(),
-                        'fileCount' => $c->files()->count(),
-                        'children'  => [],
-                    ];
-                }
-                $data[] = [
-                    'id'        => $p->id(),
-                    'slug'      => $p->slug(),
-                    'path'      => $p->slug(),
-                    'title'     => $p->title()->value(),
-                    'fileCount' => $p->files()->count(),
-                    'children'  => $children,
-                ];
-            }
-
-            return ['data' => $data];
+            return ['data' => Helpers::folderTree($root)];
         },
     ],
 
@@ -436,20 +505,20 @@ $routes = [
             $parentPath = trim((string) $kirby->request()->get('parent', ''));
 
             if (!$root) {
-                return ['status' => 'error', 'message' => 'Media Hub page not found'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.root')];
             }
 
             if ($title === '') {
-                return ['status' => 'error', 'message' => 'Folder name is required'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.name')];
             }
 
             if ($parentPath !== '') {
                 if ($guard = Helpers::requirePro()) return $guard;
                 if (!Helpers::validatePath($parentPath, $slug)) {
-                    return ['status' => 'error', 'message' => 'Invalid parent folder'];
+                    return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
                 }
                 if (substr_count($parentPath, '/') >= 1) {
-                    return ['status' => 'error', 'message' => 'Only one subfolder level is allowed'];
+                    return ['status' => 'error', 'message' => Helpers::t('msg.folder.levels')];
                 }
             }
 
@@ -458,24 +527,24 @@ $routes = [
                 : $root;
 
             if (!$parent) {
-                return ['status' => 'error', 'message' => 'Parent folder not found'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
             }
 
             $folderSlug = Str::slug($title);
 
             if ($folderSlug === '') {
-                return ['status' => 'error', 'message' => 'Invalid folder name'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.invalid')];
             }
 
             if ($parent->findPageOrDraft($folderSlug)) {
-                return ['status' => 'error', 'message' => 'A folder with that name already exists'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.exists', ['name' => $title])];
             }
 
             // Real user must be allowed to create pages here (role + blueprint).
             // Checked before impersonating: the kirby user bypasses all permissions,
             // which is still needed to list the folder (its blueprint locks changeStatus).
             if (!Helpers::canCreatePage($parent, $folderSlug, 'media-hub-folder')) {
-                return ['status' => 'error', 'message' => 'You are not allowed to create folders'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.create')];
             }
 
             try {
@@ -491,25 +560,16 @@ $routes = [
                 });
             } catch (\Throwable $e) {
                 error_log('[MediaHub] folder create failed: ' . $e->getMessage());
-                return ['status' => 'error', 'message' => 'Operation failed.'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.failed')];
             }
 
             if (!$folder) {
-                return ['status' => 'error', 'message' => 'Folder could not be created'];
+                return ['status' => 'error', 'message' => Helpers::t('error.folder.create')];
             }
-
-            $relPath = $parentPath !== '' ? $parentPath . '/' . $folderSlug : $folderSlug;
 
             return [
                 'status' => 'ok',
-                'data'   => [
-                    'id'        => $folder->id(),
-                    'slug'      => $folder->slug(),
-                    'path'      => $relPath,
-                    'title'     => $folder->title()->value(),
-                    'fileCount' => 0,
-                    'children'  => [],
-                ],
+                'data'   => Helpers::serializeFolder($folder, $parentPath),
             ];
         },
     ],
@@ -526,17 +586,17 @@ $routes = [
             $path   = str_replace('+', '/', rawurldecode($encodedPath));
 
             if (!Helpers::validatePath($path, $slug)) {
-                return ['status' => 'error', 'message' => 'Invalid folder path'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
             }
 
             $folder = $kirby->page($slug . '/' . $path);
 
             if (!$folder) {
-                return ['status' => 'error', 'message' => 'Folder not found'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
             }
 
             if (!Helpers::can($folder, 'delete')) {
-                return Helpers::forbidden('You are not allowed to delete this folder');
+                return Helpers::forbidden(Helpers::t('msg.folder.delete'));
             }
 
             $root = $folder->root();
@@ -547,7 +607,7 @@ $routes = [
                 });
             } catch (\Throwable $e) {
                 error_log('[MediaHub] folder delete failed: ' . $e->getMessage());
-                return ['status' => 'error', 'message' => 'Operation failed.'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.failed')];
             }
 
             // Kirby only removes the directory when it ends up empty. Orphaned
@@ -558,7 +618,7 @@ $routes = [
                 $left = Helpers::removeOrphanSidecars($root);
                 if (is_dir($root)) {
                     error_log('[MediaHub] folder delete incomplete, remaining: ' . implode(', ', $left));
-                    return ['status' => 'error', 'message' => 'The folder could not be fully deleted. Remaining: ' . implode(', ', array_slice($left, 0, 5))];
+                    return ['status' => 'error', 'message' => Helpers::t('msg.folder.partial', ['names' => implode(', ', array_slice($left, 0, 5))])];
                 }
             }
 
@@ -567,6 +627,8 @@ $routes = [
     ],
 
     // ── 8b. Rename a folder (title + slug; file UUIDs stay intact) ──────────
+    // In a translation only the title of that language changes: the folder has
+    // one directory, so its slug belongs to the default language.
     [
         'pattern' => 'media-hub/folders/(:any)',
         'method'  => 'PATCH',
@@ -580,7 +642,7 @@ $routes = [
             $title = trim((string) $kirby->request()->get('title', ''));
 
             if ($path === '' || !Helpers::validatePath($path, $slug)) {
-                return ['status' => 'error', 'message' => 'Invalid folder path'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
             }
 
             $folder = $kirby->page($slug . '/' . $path);
@@ -600,28 +662,30 @@ $routes = [
             }
 
             if (!$folder || $folder->intendedTemplate()->name() !== 'media-hub-folder') {
-                return ['status' => 'error', 'message' => 'Folder not found'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
             }
 
             if ($title === '') {
-                return ['status' => 'error', 'message' => 'Folder name is required'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.name')];
             }
+
+            $changeSlug = $kirby->language()?->isDefault() ?? true;
 
             // Same slug rules as creating a folder
             $newSlug = Str::slug($title);
 
-            if ($newSlug === '') {
-                return ['status' => 'error', 'message' => 'Invalid folder name'];
+            if ($changeSlug && $newSlug === '') {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.invalid')];
             }
 
             if (!Helpers::canRenameFolder($folder)) {
-                return Helpers::forbidden('You are not allowed to rename this folder');
+                return Helpers::forbidden(Helpers::t('msg.folder.rename'));
             }
 
             $parent  = $folder->parent();
-            $sibling = $parent->findPageOrDraft($newSlug);
+            $sibling = $changeSlug ? $parent->findPageOrDraft($newSlug) : null;
             if ($sibling && !$sibling->is($folder)) {
-                return ['status' => 'error', 'message' => 'A folder named "' . $newSlug . '" already exists here'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.exists', ['name' => $title])];
             }
 
             try {
@@ -632,30 +696,204 @@ $routes = [
                 if ($renamed->title()->value() !== $title) {
                     $renamed = $renamed->changeTitle($title);
                 }
-                if ($renamed->slug() !== $newSlug) {
+                if ($changeSlug && $renamed->uid() !== $newSlug) {
                     $renamed = $renamed->changeSlug($newSlug);
                 }
             } catch (\Kirby\Exception\DuplicateException $e) {
-                return ['status' => 'error', 'message' => 'A folder named "' . $newSlug . '" already exists here'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.exists', ['name' => $title])];
             } catch (\Kirby\Exception\PermissionException $e) {
-                return Helpers::forbidden('You are not allowed to rename this folder');
+                return Helpers::forbidden(Helpers::t('msg.folder.rename'));
             } catch (\Throwable $e) {
                 error_log('[MediaHub] folder rename failed for ' . $path . ': ' . $e->getMessage());
-                return ['status' => 'error', 'message' => 'Operation failed.'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.failed')];
             }
 
             $parentPath = $parent->id() === $slug ? '' : substr($parent->id(), strlen($slug) + 1);
-            $newPath    = ($parentPath !== '' ? $parentPath . '/' : '') . $renamed->slug();
+            $newPath    = ($parentPath !== '' ? $parentPath . '/' : '') . $renamed->uid();
 
             return [
                 'status' => 'ok',
                 'data'   => [
                     'oldPath' => $path,
                     'path'    => $newPath,
-                    'slug'    => $renamed->slug(),
-                    'title'   => $renamed->title()->value(),
+                    'slug'    => $renamed->uid(),
+                    'title'   => Helpers::folderTitle($renamed),
                 ],
             ];
+        },
+    ],
+
+    // ── 8c. Move a folder (changeParent → slug/UUIDs stay intact) ───────────
+    [
+        'pattern' => 'media-hub/folders/(:any)/move',
+        'method'  => 'POST',
+        'auth'    => true,
+        'action'  => function (string $encodedPath) {
+            if ($guard = Helpers::requirePro()) return $guard;
+            if (!Helpers::canMoveFolders()) return Helpers::forbidden(Helpers::t('msg.folder.move'));
+
+            $kirby      = App::instance();
+            $slug       = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
+            $path       = str_replace('+', '/', rawurldecode($encodedPath));
+            $targetPath = trim((string) $kirby->request()->get('target', ''));
+
+            if (!Helpers::validatePath($path, $slug)) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
+            }
+
+            $folder = $kirby->page($slug . '/' . $path);
+            if (!$folder || !Helpers::isInsideRoot($folder->id(), $slug)) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
+            }
+
+            if ($targetPath !== '' && !Helpers::validatePath($targetPath, $slug)) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
+            }
+
+            // Target must be top-level (no slashes) — moving into a subfolder would create level 3
+            if ($targetPath !== '' && str_contains($targetPath, '/')) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.levels')];
+            }
+
+            // Cannot move into itself or a descendant
+            if ($targetPath !== '' && ($targetPath === $path || str_starts_with($targetPath, $path . '/'))) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.itself')];
+            }
+
+            // Moving a folder that has children into another folder would create level 3
+            if ($targetPath !== '' && $folder->children()->count() > 0) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.hassub')];
+            }
+
+            $root   = $kirby->page($slug);
+            $target = $targetPath !== ''
+                ? $root->find($targetPath)
+                : $root;
+
+            if (!$target) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
+            }
+
+            // Already in the right place — no-op
+            if ($folder->parent()->id() === $target->id()) {
+                $currentPath = substr($folder->id(), strlen($slug) + 1);
+                return ['status' => 'ok', 'data' => ['oldPath' => $currentPath, 'path' => $currentPath, 'slug' => $folder->uid(), 'title' => Helpers::folderTitle($folder)]];
+            }
+
+            $folderSlug = $folder->uid();
+
+            if ($target->findPageOrDraft($folderSlug)) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.exists', ['name' => Helpers::folderTitle($folder)])];
+            }
+
+            try {
+                // Replicate move() internals directly to bypass commit()'s blueprint
+                // acceptance check, which rejects the media-hub root as a valid parent
+                // even though it already holds media-hub-folder children.
+                $moved = $kirby->impersonate('kirby', function () use ($folder, $target) {
+                    $newRoot = $target->root() . '/' . $folder->dirname();
+
+                    // Clear UUID entries so stale paths are not served while moving.
+                    $folder->uuid()?->clear(true);
+
+                    // Atomic directory move (rename under the hood on the same volume).
+                    if (\Kirby\Filesystem\Dir::move($folder->root(), $newRoot) !== true) {
+                        throw new \RuntimeException('Directory move failed');
+                    }
+
+                    // Thumbnails are keyed by page ID; they're now stale.
+                    \Kirby\Filesystem\Dir::remove($folder->mediaRoot());
+
+                    // Flush parent's in-memory collection so the new child is visible.
+                    $target->purge();
+
+                    $newPage = $target->childrenAndDrafts()->find($folder->uid());
+                    if (!$newPage) {
+                        throw new \RuntimeException('Moved page not found after move');
+                    }
+
+                    // Re-populate UUID cache for all files at the new location.
+                    $newPage->uuid()?->populate(recursive: true);
+
+                    return $newPage;
+                });
+            } catch (\Throwable $e) {
+                error_log('[MediaHub] folder move failed for ' . $path . ': ' . $e->getMessage());
+                return ['status' => 'error', 'message' => Helpers::t('msg.failed')];
+            }
+
+            // Flush UUID cache so file:// references immediately resolve to new paths.
+            try { $kirby->cache('uuid')->flush(); } catch (\Throwable $e) {}
+
+            $newPath = $targetPath !== ''
+                ? $targetPath . '/' . $moved->uid()
+                : $moved->uid();
+
+            return [
+                'status' => 'ok',
+                'data'   => [
+                    'oldPath' => $path,
+                    'path'    => $newPath,
+                    'slug'    => $moved->uid(),
+                    'title'   => Helpers::folderTitle($moved),
+                ],
+            ];
+        },
+    ],
+
+    // ── 8d. Reorder top-level folders (adjust num prefixes) ─────────────────
+    [
+        'pattern' => 'media-hub/folders-reorder',
+        'method'  => 'POST',
+        'auth'    => true,
+        'action'  => function () {
+            if ($guard = Helpers::requirePro()) return $guard;
+            if ($guard = Helpers::requireAdmin()) return $guard;
+
+            $kirby        = App::instance();
+            $mediaHubSlug = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
+            $order        = $kirby->request()->get('order', []);
+
+            if (!is_array($order) || count($order) < 2) {
+                return ['status' => 'ok'];
+            }
+
+            foreach ($order as $folderSlug) {
+                if (!is_string($folderSlug) || trim($folderSlug) === '' || str_contains($folderSlug, '/')) {
+                    return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
+                }
+            }
+
+            $root = $kirby->page($mediaHubSlug);
+            if (!$root) {
+                return ['status' => 'error', 'message' => Helpers::t('msg.root')];
+            }
+
+            try {
+                $kirby->impersonate('kirby', function () use ($root, $order) {
+                    // Phase 1: move all to high temp nums to avoid rename conflicts
+                    foreach ($order as $i => $folderSlug) {
+                        $root->purge();
+                        $page = $root->find($folderSlug);
+                        if ($page) {
+                            $page->changeNum(1000 + $i);
+                        }
+                    }
+                    // Phase 2: assign final 1-based positions
+                    foreach ($order as $i => $folderSlug) {
+                        $root->purge();
+                        $page = $root->find($folderSlug);
+                        if ($page) {
+                            $page->changeNum($i + 1);
+                        }
+                    }
+                });
+            } catch (\Throwable $e) {
+                error_log('[MediaHub] folder reorder failed: ' . $e->getMessage());
+                return ['status' => 'error', 'message' => Helpers::t('msg.failed')];
+            }
+
+            return ['status' => 'ok'];
         },
     ],
 
@@ -666,33 +904,53 @@ $routes = [
         'auth'    => true,
         'action'  => function (string $uuid) {
             $kirby  = App::instance();
-            $needle = 'file://' . rawurldecode($uuid);
-            $usages = [];
-            $seen   = [];
+            $slug   = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
+            $uuid  = rawurldecode($uuid);
+            // Same scope as Helpers::usageCounts(), so this list and the
+            // "unused" filter never disagree
+            $usage = Helpers::usages($slug)[$uuid] ?? ['count' => 0, 'usages' => []];
 
-            foreach ($kirby->site()->index() as $p) {
-                if (!$p->isReadable()) continue;
-                if (isset($seen[$p->id()])) {
-                    continue;
+            return [
+                'uuid'   => $uuid,
+                'count'  => $usage['count'],
+                'usages' => $usage['usages'],
+            ];
+        },
+    ],
+
+    // ── 9b. Which files would be missed? Asked before deleting several files ─
+    // Body: { ids: [...] } or { folder: 'path' } (incl. subfolders). Read-only.
+    [
+        'pattern' => 'media-hub/delete-check',
+        'method'  => 'POST',
+        'auth'    => true,
+        'action'  => function () {
+            $kirby  = App::instance();
+            $slug   = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
+            $folder = trim((string) $kirby->request()->get('folder', ''));
+            $files  = [];
+
+            if ($folder !== '') {
+                if (!Helpers::validatePath($folder, $slug)) {
+                    return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')], 404);
                 }
-                foreach ($p->content()->fields() as $fieldKey => $fieldObj) {
-                    if (str_contains((string) $fieldObj->value(), $needle)) {
-                        $usages[]       = [
-                            'pageId' => $p->id(),
-                            'title'  => $p->title()->value(),
-                            'url'    => $p->panel()->url(true),
-                            'field'  => $fieldKey,
-                        ];
-                        $seen[$p->id()] = true;
-                        break;
+                $files = Helpers::hubFiles($kirby->page($slug . '/' . $folder));
+            } else {
+                foreach ((array) $kirby->request()->get('ids', []) as $encodedId) {
+                    $file = Helpers::loadScopedFile(str_replace('+', '/', rawurldecode((string) $encodedId)), $slug);
+                    // Files that can't be loaded can't be deleted either
+                    if ($file instanceof \Kirby\Cms\File) {
+                        $files[] = $file;
                     }
                 }
             }
 
+            $uuids = $files ? Helpers::usageCounts($slug) : [];
+            $used  = array_filter($files, fn ($file) => isset($uuids[$file->uuid()->id()]));
+
             return [
-                'uuid'   => $uuid,
-                'count'  => count($usages),
-                'usages' => $usages,
+                'total' => count($files),
+                'used'  => array_values(array_map(fn ($file) => $file->filename(), $used)),
             ];
         },
     ],
@@ -765,7 +1023,7 @@ $routes = [
         },
     ],
 
-    // ── 11. Unused file count (on-demand) ───────────────────────────────────
+    // ── 11. Check counts: unused files, images without alt text ─────────────
     [
         'pattern' => 'media-hub/stats/unused',
         'method'  => 'GET',
@@ -776,33 +1034,43 @@ $routes = [
             $root  = $kirby->page($slug);
 
             if (!$root) {
-                return ['unused' => 0];
+                return ['total' => 0, 'unused' => 0, 'missingAlt' => 0, 'duplicates' => 0, 'hasAudio' => false];
             }
 
-            $allFiles = [];
-            foreach ($root->files() as $f) $allFiles[] = $f;
-            foreach ($root->index() as $child) {
-                foreach ($child->files() as $f) $allFiles[] = $f;
+            $used       = Helpers::usageCounts($slug);
+            $unused     = 0;
+            $missingAlt = 0;
+            $hasAudio   = false;
+            $files      = Helpers::hubFiles($root);
+            foreach ($files as $file) {
+                if (!isset($used[$file->uuid()->id()])) $unused++;
+                if (Helpers::isAltMissing($file)) $missingAlt++;
+                if ($file->type() === 'audio') $hasAudio = true;
             }
 
-            $unusedCount = 0;
-            foreach ($allFiles as $file) {
-                $needle = 'file://' . $file->uuid()->id();
-                $used   = false;
-                foreach ($kirby->site()->index() as $p) {
-                    if (Helpers::isInsideRoot($p->id(), $slug)) continue;
-                    foreach ($p->content()->fields() as $fieldObj) {
-                        if (str_contains((string) $fieldObj->value(), $needle)) {
-                            $used = true;
-                            break 2;
-                        }
-                    }
-                }
-                if (!$used) $unusedCount++;
+            // Redundant copies, like `exactWasted` of the duplicates route;
+            // null where that route is not available
+            $duplicates = null;
+            if (!Helpers::requirePro() && count($files) <= Helpers::MAX_DUPLICATE_SCAN) {
+                $duplicates = count($files) - count(array_unique(Helpers::fileHashes($files)));
             }
 
-            return ['unused' => $unusedCount];
+            return [
+                'total'      => count($files),
+                'unused'     => $unused,
+                'missingAlt' => $missingAlt,
+                'duplicates' => $duplicates,
+                'hasAudio'   => $hasAudio, // the type filter only offers it then
+            ];
         },
+    ],
+
+    // ── Texts of the picker field, in the language of the Panel's dropdown ──
+    [
+        'pattern' => 'media-hub/labels',
+        'method'  => 'GET',
+        'auth'    => true,
+        'action'  => fn () => ['labels' => Helpers::labels()],
     ],
 
     // ── 12. Picker — search all media-hub files for the picker field ────────
@@ -818,28 +1086,12 @@ $routes = [
             $type   = (string) $kirby->request()->get('type', '');
             $folder = trim((string) $kirby->request()->get('folder', ''));
             $tag    = trim((string) $kirby->request()->get('tag', ''));
+            $limit  = min(1000, max(1, (int) $kirby->request()->get('limit', 30)));
             $page   = max(1, (int) $kirby->request()->get('page', 1));
-            $limit  = 30;
+            $offset = max(0, (int) $kirby->request()->get('offset', ($page - 1) * $limit));
 
             if (!$root) {
                 return ['data' => [], 'folders' => [], 'pagination' => ['total' => 0, 'page' => 1, 'limit' => $limit]];
-            }
-
-            // Build folder tree for the picker sidebar
-            $folderTree = [];
-            foreach ($root->children()->listed() as $p) {
-                $children = [];
-                foreach ($p->children()->listed() as $c) {
-                    $children[] = [
-                        'path'  => $p->slug() . '/' . $c->slug(),
-                        'title' => $c->title()->value(),
-                    ];
-                }
-                $folderTree[] = [
-                    'path'     => $p->slug(),
-                    'title'    => $p->title()->value(),
-                    'children' => $children,
-                ];
             }
 
             // Collect files — specific folder or all
@@ -897,20 +1149,11 @@ $routes = [
 
             // Full-text search: filename, title, alt, description, copyright, photographer
             if ($query !== '') {
-                $q        = mb_strtolower($query);
-                $allFiles = array_values(array_filter($allFiles, fn ($f) =>
-                    str_contains(mb_strtolower($f->filename()), $q) ||
-                    str_contains(mb_strtolower((string) $f->content()->get('title')->value()), $q) ||
-                    str_contains(mb_strtolower((string) $f->content()->get('alt')->value()), $q) ||
-                    str_contains(mb_strtolower((string) $f->content()->get('description')->value()), $q) ||
-                    str_contains(mb_strtolower((string) $f->content()->get('copyright')->value()), $q) ||
-                    str_contains(mb_strtolower((string) $f->content()->get('photographer')->value()), $q)
-                ));
+                $allFiles = array_values(array_filter($allFiles, fn ($f) => Helpers::matchesSearch($f, $query)));
             }
 
             $allFiles = array_values($allFiles);
             $total    = count($allFiles);
-            $offset   = ($page - 1) * $limit;
             $slice    = array_slice($allFiles, $offset, $limit);
 
             $data = [];
@@ -918,7 +1161,7 @@ $routes = [
                 $thumb = null;
                 if ($file->type() === 'image') {
                     try {
-                        $thumb = $file->thumb(['width' => 200])->url();
+                        $thumb = $file->thumb(['width' => 400])->url();
                     } catch (\Throwable $e) {
                         $thumb = $file->url();
                     }
@@ -930,7 +1173,7 @@ $routes = [
                     'url'      => $file->url(),
                     'thumb'    => $thumb,
                     'type'     => $file->type(),
-                    'title'    => (string) $file->content()->get('title')->or($file->filename())->value(),
+                    'title'    => Helpers::fileTitle($file),
                     'alt'      => (string) $file->content()->get('alt')->value(),
                     'focus'    => (string) $file->content()->get('focus')->value(),
                 ];
@@ -940,7 +1183,7 @@ $routes = [
                 'data'        => $data,
                 // lets the picker build the upload target: pages/<root>+<folder>/files
                 'root'        => $slug,
-                'folderTree'  => $folderTree,
+                'folderTree'  => Helpers::folderTree($root),
                 'tags'        => $tagList,
                 'pagination'  => [
                     'total' => $total,
@@ -1043,7 +1286,7 @@ $routes = [
             $tag   = trim(rawurldecode($encodedTag));
 
             if (!$root || $tag === '') {
-                return ['status' => 'error', 'message' => 'Invalid tag'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.tag')];
             }
 
             $allFiles = [];
@@ -1064,7 +1307,7 @@ $routes = [
                 if (!in_array($tag, $existing, true)) continue;
 
                 if (!Helpers::can($file, 'update')) {
-                    $errors[] = $file->filename() . ': permission denied';
+                    $errors[] = Helpers::t('msg.bulk.permission', ['name' => $file->filename()]);
                     continue;
                 }
 
@@ -1074,7 +1317,7 @@ $routes = [
                     $updated++;
                 } catch (\Throwable $e) {
                     error_log('[MediaHub] tag delete failed for ' . $file->filename() . ': ' . $e->getMessage());
-                    $errors[] = $file->filename() . ': operation failed';
+                    $errors[] = Helpers::t('msg.bulk.failed', ['name' => $file->filename()]);
                 }
             }
 
@@ -1098,14 +1341,14 @@ $routes = [
             foreach ($ids as $encodedId) {
                 $id   = str_replace('+', '/', rawurldecode((string) $encodedId));
                 $file = Helpers::loadScopedFile($id, $slug);
-                if ($file instanceof \Kirby\Http\Response) { $errors[] = basename($id) . ': access denied'; continue; }
-                if (!Helpers::canDeleteFile($file)) { $errors[] = basename($id) . ': permission denied'; continue; }
+                if ($file instanceof \Kirby\Http\Response) { $errors[] = Helpers::t('msg.bulk.access', ['name' => basename($id)]); continue; }
+                if (!Helpers::canDeleteFile($file)) { $errors[] = Helpers::t('msg.bulk.permission', ['name' => basename($id)]); continue; }
                 try {
                     $file->delete();
                     $deleted++;
                 } catch (\Throwable $e) {
                     error_log('[MediaHub] bulk delete failed for ' . basename($id) . ': ' . $e->getMessage());
-                    $errors[] = basename($id) . ': operation failed';
+                    $errors[] = Helpers::t('msg.bulk.failed', ['name' => basename($id)]);
                 }
             }
 
@@ -1127,7 +1370,7 @@ $routes = [
             $targetFolder = trim((string) $kirby->request()->get('targetFolder', ''));
 
             if ($targetFolder !== '' && !Helpers::validatePath($targetFolder, $slug)) {
-                return ['status' => 'error', 'message' => 'Invalid target folder path'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
             }
 
             $target = $targetFolder !== ''
@@ -1135,7 +1378,7 @@ $routes = [
                 : $kirby->page($slug);
 
             if (!$target) {
-                return ['status' => 'error', 'message' => 'Target folder not found'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.folder.notfound')];
             }
 
             $moved  = 0;
@@ -1144,23 +1387,24 @@ $routes = [
             foreach ($ids as $encodedId) {
                 $id   = str_replace('+', '/', rawurldecode((string) $encodedId));
                 $file = Helpers::loadScopedFile($id, $slug);
-                if ($file instanceof \Kirby\Http\Response) { $errors[] = basename($id) . ': access denied'; continue; }
+                if ($file instanceof \Kirby\Http\Response) { $errors[] = Helpers::t('msg.bulk.access', ['name' => basename($id)]); continue; }
                 if ($file->parent()->id() === $target->id()) { $moved++; continue; }
 
                 // A move is create-in-target + delete-in-source for the real user
                 if (!Helpers::can($file, 'delete') || !Helpers::canCreateFile($target, $file->filename())) {
-                    $errors[] = $file->filename() . ': permission denied';
+                    $errors[] = Helpers::t('msg.bulk.permission', ['name' => $file->filename()]);
                     continue;
                 }
                 if ($target->file($file->filename())) {
-                    $errors[] = $file->filename() . ': a file with this name already exists in the target folder';
+                    $errors[] = Helpers::t('msg.bulk.exists', ['name' => $file->filename()]);
                     continue;
                 }
 
                 try {
                     $kirby->impersonate('kirby', function () use ($file, $target) {
-                        $content = $file->content()->toArray();
-                        $oldUuid = $file->uuid()->id();
+                        $content  = $file->content()->toArray();
+                        $oldUuid  = $file->uuid()->id();
+                        $modified = filemtime($file->root());
 
                         $newFile = $target->createFile([
                             'source'   => $file->root(),
@@ -1168,14 +1412,23 @@ $routes = [
                             'template' => 'media-hub-asset',
                             'content'  => $content,
                         ]);
-                        // Re-stamp the old UUID so existing references remain valid
-                        $newFile->update(['uuid' => $oldUuid]);
+                        if (method_exists($file->storage(), 'copyAll')) {
+                            // The content of every language as it was, including the
+                            // UUID, so existing references remain valid
+                            $file->storage()->copyAll(to: $newFile->storage());
+                        } else {
+                            $newFile->update(['uuid' => $oldUuid]);
+                        }
+                        // A moved file isn't a new one
+                        if ($modified !== false) {
+                            @touch($newFile->root(), $modified);
+                        }
                         $file->delete();
                     });
                     $moved++;
                 } catch (\Throwable $e) {
                     error_log('[MediaHub] bulk move failed for ' . $file->filename() . ': ' . $e->getMessage());
-                    $errors[] = $file->filename() . ': operation failed';
+                    $errors[] = Helpers::t('msg.bulk.failed', ['name' => $file->filename()]);
                 }
             }
 
@@ -1198,10 +1451,10 @@ $routes = [
             $startAt = max(1, (int) $kirby->request()->get('startAt', 1));
 
             if ($pattern === '') {
-                return ['status' => 'error', 'message' => 'Pattern is required'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.pattern')];
             }
             if (count($ids) > 1 && !str_contains($pattern, '{n}')) {
-                return ['status' => 'error', 'message' => 'Pattern must contain {n} when renaming several files'];
+                return ['status' => 'error', 'message' => Helpers::t('msg.pattern.n')];
             }
 
             $renamed = 0;
@@ -1211,11 +1464,11 @@ $routes = [
             foreach ($ids as $encodedId) {
                 $id   = str_replace('+', '/', rawurldecode((string) $encodedId));
                 $file = Helpers::loadScopedFile($id, $slug);
-                if ($file instanceof \Kirby\Http\Response) { $errors[] = basename($id) . ': access denied'; $i++; continue; }
+                if ($file instanceof \Kirby\Http\Response) { $errors[] = Helpers::t('msg.bulk.access', ['name' => basename($id)]); $i++; continue; }
 
                 $newSlug = Str::slug(str_replace('{n}', $i, $pattern));
-                if ($newSlug === '') { $errors[] = $file->filename() . ': empty slug'; $i++; continue; }
-                if (!Helpers::can($file, 'changeName')) { $errors[] = $file->filename() . ': permission denied'; $i++; continue; }
+                if ($newSlug === '') { $errors[] = Helpers::t('msg.bulk.name', ['name' => $file->filename()]); $i++; continue; }
+                if (!Helpers::can($file, 'changeName')) { $errors[] = Helpers::t('msg.bulk.permission', ['name' => $file->filename()]); $i++; continue; }
 
                 try {
                     $kirby->impersonate('kirby', function () use ($file, $newSlug) {
@@ -1224,7 +1477,7 @@ $routes = [
                     $renamed++;
                 } catch (\Throwable $e) {
                     error_log('[MediaHub] bulk rename failed for ' . $file->filename() . ': ' . $e->getMessage());
-                    $errors[] = $file->filename() . ': operation failed';
+                    $errors[] = Helpers::t('msg.bulk.failed', ['name' => $file->filename()]);
                 }
                 $i++;
             }
@@ -1253,8 +1506,8 @@ $routes = [
             foreach ($ids as $encodedId) {
                 $id   = str_replace('+', '/', rawurldecode((string) $encodedId));
                 $file = Helpers::loadScopedFile($id, $slug);
-                if ($file instanceof \Kirby\Http\Response) { $errors[] = basename($id) . ': access denied'; continue; }
-                if (!Helpers::can($file, 'update')) { $errors[] = $file->filename() . ': permission denied'; continue; }
+                if ($file instanceof \Kirby\Http\Response) { $errors[] = Helpers::t('msg.bulk.access', ['name' => basename($id)]); continue; }
+                if (!Helpers::can($file, 'update')) { $errors[] = Helpers::t('msg.bulk.permission', ['name' => $file->filename()]); continue; }
 
                 $raw      = (string) $file->content()->get('tags')->value();
                 $existing = $raw !== '' ? array_map('trim', explode(',', $raw)) : [];
@@ -1274,7 +1527,7 @@ $routes = [
                     $updated++;
                 } catch (\Throwable $e) {
                     error_log('[MediaHub] bulk tag failed for ' . $file->filename() . ': ' . $e->getMessage());
-                    $errors[] = $file->filename() . ': operation failed';
+                    $errors[] = Helpers::t('msg.bulk.failed', ['name' => $file->filename()]);
                 }
             }
 
@@ -1289,7 +1542,8 @@ $routes = [
         'auth'    => true,
         'action'  => function () {
             if ($guard = Helpers::requirePro()) return $guard;
-            if ($guard = Helpers::requireAdmin()) return $guard;
+            // Read-only, so open to everyone with access to the Media Hub.
+            // Deleting a copy checks the user's permission for that file.
             $kirby = App::instance();
             $slug  = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
             $root  = $kirby->page($slug);
@@ -1299,27 +1553,27 @@ $routes = [
             }
 
             // Gather all files once
-            $allFiles = [];
-            foreach ($root->files() as $f)  $allFiles[] = $f;
-            foreach ($root->index() as $child) {
-                foreach ($child->files() as $f) $allFiles[] = $f;
-            }
+            $allFiles = Helpers::hubFiles($root);
 
             // Reject oversized libraries to prevent memory exhaustion / timeout DoS
-            $limit = 500;
+            $limit = Helpers::MAX_DUPLICATE_SCAN;
             if (count($allFiles) > $limit) {
                 return \Kirby\Http\Response::json([
                     'status'   => 'error',
-                    'message'  => 'Library too large for duplicate scan (' . count($allFiles) . ' files). Maximum is ' . $limit . '.',
+                    'message'  => Helpers::t('duplicates.toolarge'),
                     'tooLarge' => true,
                 ], 422);
             }
 
             // Compute MD5 hashes once (reused for both exact + similar checks)
-            $hashById = [];
-            foreach ($allFiles as $file) {
-                $hashById[$file->id()] = md5_file($file->root());
-            }
+            $hashById = Helpers::fileHashes($allFiles);
+
+            // Where each copy is used, so editors can decide which one to keep
+            $usages    = Helpers::usages($slug);
+            $serialize = function (\Kirby\Cms\File $file) use ($usages) {
+                $usage = $usages[$file->uuid()->id()] ?? ['count' => 0, 'usages' => []];
+                return Helpers::serializeFile($file) + ['usageCount' => $usage['count'], 'usages' => $usage['usages']];
+            };
 
             // ── Exact duplicates (identical content by hash) ─────────────────
             $hashMap = [];
@@ -1336,7 +1590,7 @@ $routes = [
                 usort($group, fn ($a, $b) => $a->modified() <=> $b->modified());
                 $exactGroups[] = [
                     'hash'  => $hash,
-                    'files' => array_map(fn ($f) => Helpers::serializeFile($f), $group),
+                    'files' => array_map($serialize, $group),
                 ];
             }
 
@@ -1374,7 +1628,7 @@ $routes = [
                 usort($group, fn ($a, $b) => strcmp($a->filename(), $b->filename()));
                 $similarGroups[] = [
                     'baseName' => $base,
-                    'files'    => array_map(fn ($f) => Helpers::serializeFile($f), $group),
+                    'files'    => array_map($serialize, $group),
                 ];
             }
 
@@ -1392,12 +1646,50 @@ $routes = [
         },
     ],
 
+    // ── 21. Merge identical files ───────────────────────────────────────────
+    // Body: { keep: id, remove: [ids] }. Every use of the removed copies is
+    // switched to the kept file, then the copies are deleted.
+    [
+        'pattern' => 'media-hub/duplicates/merge',
+        'method'  => 'POST',
+        'auth'    => true,
+        'action'  => function () {
+            if ($guard = Helpers::requirePro()) return $guard;
+            $kirby = App::instance();
+            $slug  = $kirby->option('kirbycode.media-hub.root-slug', 'media-hub');
+            $load  = fn ($id) => Helpers::loadScopedFile(str_replace('+', '/', rawurldecode((string) $id)), $slug);
+
+            $keep   = $load($kirby->request()->get('keep', ''));
+            $remove = array_values(array_unique(array_map('strval', (array) $kirby->request()->get('remove', []))));
+            if ($keep instanceof \Kirby\Http\Response) return $keep;
+            if ($remove === [] || count($remove) > Helpers::MAX_DUPLICATE_SCAN) {
+                return \Kirby\Http\Response::json(['status' => 'error', 'message' => Helpers::t('msg.failed')], 400);
+            }
+
+            $copies = [];
+            foreach ($remove as $id) {
+                $copy = $load($id);
+                if ($copy instanceof \Kirby\Http\Response) return $copy;
+                $copies[] = $copy;
+            }
+
+            $result = Helpers::mergeFiles($keep, $copies, $slug);
+            if ($result['status'] !== 'ok') {
+                return \Kirby\Http\Response::json($result, 409);
+            }
+            return $result;
+        },
+    ],
+
 ];
 
 return Helpers::guardAreaAccess($routes, [
     // used by the mediahubpicker field on any page — not Media Hub management
     'GET media-hub/picker',
+    'GET media-hub/labels',
+    'GET media-hub/previews',
     'GET media-hub/files/(:any)',
     'PATCH media-hub/files/(:any)/update',
+    'POST media-hub/files/(:any)/suggest-alt',
     'POST media-hub/files/(:any)/replace',
 ]);

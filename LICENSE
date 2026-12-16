@@ -1,22 +1,41 @@
-Proprietary License
+Kirby Media Hub Pro — License
 
 Copyright (c) 2026 Shivlal Sheladiya (kirbycode.com). All rights reserved.
 
-This software and its source code are proprietary and confidential.
-A valid license purchased at https://kirbycode.com is required to use this software.
+This software is proprietary. It is not open source.
 
-PERMITTED USE
-- You may install and use this software on websites you own or manage, up to the
-  number of sites covered by your purchased license.
-- You may modify the source code for your own use on licensed sites.
+1. FREE EDITION
+   Without a license key, the software runs as the Free edition. You may use the
+   Free edition on any number of websites, free of charge.
 
-RESTRICTIONS
-- You may not redistribute, resell, sublicense, or share this software or its
-  source code with any third party.
-- You may not use this software on unlicensed sites.
-- You may not remove or alter any copyright, license, or attribution notices.
+2. PRO LICENSE
+   The Pro features need a license key, purchased at
+   https://www.kirbycode.com/kirby-media-hub
 
-NO WARRANTY
-THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
-DAMAGES, OR OTHER LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.
+   - One license covers one website (one production domain). Local, staging and
+     test copies of that website are included.
+   - Price: EUR 40 per website, paid once.
+   - The license includes updates for 1 year from the date of purchase. After
+     that, the version you have keeps working without limit. Newer versions
+     released later need a renewal of the license.
+
+3. YOU MAY
+   - install and use the software on the websites covered by your licenses;
+   - change the source code for your own use on those websites.
+
+4. YOU MAY NOT
+   - sell, give away, publish or otherwise share the software or your license
+     key with others, changed or unchanged;
+   - use the Pro features on a website without a license for it;
+   - remove or work around the license check;
+   - remove or change copyright and license notices.
+
+5. THIRD-PARTY CODE
+   The files in assets/preview (PDF.js, docx-preview, JSZip) are third-party
+   software under their own open source licenses, see
+   assets/preview/LICENSES.txt. This license does not change those terms.
+
+6. NO WARRANTY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
+   DAMAGES OR OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.

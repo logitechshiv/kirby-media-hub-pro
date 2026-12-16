@@ -7,7 +7,74 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
-## [Unreleased]
+## [2.0.0] — 2026-12-16
+
+A new interface for editors, built from their feedback. Tags, the stats bar and the Smart Filter are gone; see "Removed" and the README's [upgrade notes](README.md#upgrading-from-1x).
+
+### Added
+
+- **Merging duplicates** — the Duplicates view shows where each copy is used and offers one action, "Merge": the editor picks the file that stays (the most used one is suggested), every use of the other copies is switched to it on all pages, drafts, translations, unsaved changes and the site settings, and the copies are deleted. Empty texts of the kept file are filled from the copies. Nothing changes if a page using a copy can't be edited right now. New route: `POST media-hub/duplicates/merge`; `GET media-hub/duplicates` returns `usageCount` and `usages` per file.
+- **List view** — a compact table with thumbnail, name, type, size, dimensions, alt text status and usage, next to the tiles. Every column can be sorted. The browser remembers the view and the order.
+- **Sorting** — a menu in the toolbar for both views. `GET media-hub/files` accepts `sort` (`date`, `name`, `type`, `size`, `dimensions`, `alt`, `usage`) and `dir` (`asc`, `desc`); without `sort`, the order is unchanged. `details=1` adds `width`, `height` and `usageCount`.
+- **Download** — for a single file in the detail panel, and for all selected files.
+- **Move, copy URL** as buttons in the detail panel.
+- **Checks in the sidebar** — "Not used" and "Without alt text" show a count and filter the grid to exactly those files. `GET media-hub/files` accepts `check=unused` or `check=missing-alt`.
+- **AI alt text suggestion** — a button next to the alt text field, in the detail panel and the picker, fills in a suggestion using the Alter plugin's configuration. The suggestion is shown below the field and only stored when the editor accepts it. New route: `POST media-hub/files/(:any)/suggest-alt`.
+- **"Alt text missing" badge** on image cards.
+- **Language switch** in the toolbar on multi-language sites.
+- **Translations** — the whole Media Hub is available in German, English, Spanish, French and Italian (`translations/*.php`). The Media Hub and the picker field follow the language selected in the Panel's language dropdown, including messages from the server and date formats. Kirby's file view follows the language of the user's account.
+- **Readable names** — a file without a title is shown with a readable version of its filename ("hero-video-poster.webp" → "Hero Video Poster"), a folder titled with a slug as "Lösungen" instead of "loesungen". Display only, nothing is changed in the content. Search finds the readable names too.
+- **"Load more"** instead of pages, in the Media Hub and the picker. `GET media-hub/files` and `GET media-hub/picker` accept `offset` and `limit`; `page` still works.
+
+- **Previous/next in the detail panel** — buttons and the arrow keys go through the current list, loading more files at its end.
+- **Image dimensions** in the detail panel.
+- **Document previews** — PDF and Word files (docx) show their first page instead of an icon, in the Media Hub, the picker and the picker field. PowerPoint, Excel and OpenDocument files show the picture stored in them, if there is one. The browser draws them with PDF.js and docx-preview, which come with the plugin and are only loaded when a document comes into view.
+- **Video previews** — tiles, the picker and the picker field show a frame of the video with its duration instead of an icon. The detail panels have a player, with duration and dimensions next to it.
+
+### Changed
+
+- **Calmer design** — one toolbar instead of two bars, a plain sidebar with "New folder" below the folders, larger tiles without coloured lines, and the same two colours everywhere, also in the picker.
+- **Newest files first** instead of by filename.
+- **Selecting without a mode** — every file has a checkbox, and a click on the file still opens it. The actions are in a bar above the files that doesn't move them. The "Select" button is gone.
+- **Upload by dropping files anywhere** on the file area, not only on the strip above the files.
+- **Shorter detail panel** — one line with the file's data, "Used on" without an extra click, and small buttons for all actions. The photographer is under "More details", in the picker as well. The optimize button is only shown to admins, who are the only ones allowed to use it.
+- **Uncropped images** — the grid, the picker and the Duplicates view show the whole image on a checkerboard instead of cutting it to the tile.
+- **Detail panel over the grid** — opening it no longer makes the grid narrower, so the tiles stay where they are. The open file is framed, and **Esc** closes the panel.
+- **Automatic saving** — title, alt text and the other fields of a file are saved by themselves, in the detail panel and the picker. The "Save metadata" button is gone. If saving fails, the text stays and leaving asks first. Only changed fields are sent.
+- **Picker field with thumbnail** — the selected file is shown as a card with a proper thumbnail and title instead of a small chip. "Choose from Media Hub" and "Upload" are always available, so a file can be replaced without removing it first. After an upload, the picker opens with the new file selected.
+- The picker field and the picker use 400 px thumbnails, like the Media Hub.
+- **No delete button on tiles** — hovering a tile no longer shows an ×. Single files are deleted in the detail panel.
+- **Warning before deleting files in use** — the detail panel, bulk delete, folder delete and the Duplicates view say which files are in use. If the check fails, nothing is deleted. New route: `POST media-hub/delete-check`.
+- **File tiles show the title** over up to two lines, with the filename as tooltip. The Duplicates view shows both.
+- **Folder names per language** — renaming a folder in a translation changes only the name in that language. The slug belongs to the default language.
+- After saving, uploading or switching the language, all files loaded so far stay loaded.
+- Duplicates view: deleting always asks first. The "Keep shortest name / oldest / newest" buttons are replaced by merging.
+- `GET media-hub/usage/(:any)`: `count` includes pages the user cannot read; `usages` still lists only readable ones.
+- Saving an alt text also updates an unsaved draft of it, so the Alter plugin's area shows the same text.
+- Saving metadata no longer copies the default language's alt text into a translation.
+- **"Pro Smart" is now called "Pro".**
+- **Search field always visible** — the search field now sits permanently in the toolbar, next to the type filter. The "Search" button in the top bar is gone; clear the field to show all files again.
+- **Duplicates moved to the sidebar** — listed under "Check" with the number of redundant copies. Open to everyone with access to the Media Hub, no longer only to admins; delete buttons only appear for files the user may delete.
+- The duplicate scan only reads files that share their size with another file.
+- `GET media-hub/stats/unused` also returns `total` and `duplicates`.
+
+### Removed
+
+- **Stats bar, tag list and Smart Filter** in the Media Hub view, including deleting a tag from all files at once. The API routes and parameters are unchanged.
+- **Tags** — no longer in the selection bar, the metadata form, the picker's sidebar and the file blueprint. Stored tags stay in the content files, and the API routes are unchanged.
+
+### Fixed
+
+- **"AI-generated" per language** — the switch had to be set in every language. It now applies to all of them, whichever language is selected, and is stored in the default language only. Templates should read it with `$file->content('default')->get('aigenerated')`, because older translations may still contain a value of their own until the switch is used again.
+- **Moving files lost texts** — moving a file copied the texts of the current language over the default language and dropped the others. "Uploaded by" and the file's date changed as well. All of this is now kept.
+- **Picker field empty after saving** — on Kirby 6, the Save button emptied the picker field. The selection is now kept. The field also updates when changes are discarded or the language is switched.
+- **Closing the file dialog** without choosing a file also closed the picker.
+- **Picker in the top left corner** — the Panel's styles moved the picker window to the top left of the screen. It is centred again.
+- **Folders renamed in a translation** — the folder's path changed with the language, and it could no longer be opened. Paths are now the same in every language.
+- **Metadata form without permission** — the detail panel let users type into the form even if they may not edit the file. It is now read-only for them.
+- **Delete button without permission** — the detail panel offered "Delete File" to users who may not delete the file. It is now hidden.
+- **Unused files** — files used only in the site settings, a draft, another language or an unsaved change were counted as unused. "Used on" now lists these places too.
+- **"Used on" links** — page links in the file detail panel opened a 404. They now open the page in the Panel, including on subfolder installs and with a custom Panel slug.
 
 ---
 

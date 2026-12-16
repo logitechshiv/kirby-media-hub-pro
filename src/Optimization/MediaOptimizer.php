@@ -77,53 +77,56 @@ class MediaOptimizer
         $root = $file->root();
         if (!is_readable($root)) return self::noop();
 
+        // Write WebP to Kirby cache dir — same local filesystem (fast), definitely
+        // writable, never scanned as media. Direct copy() bypasses Kirby's replace()
+        // which blocks mime-type changes (image/png → image/webp).
         $tmpPath = self::encodeWebp($root, $file->extension(), $opt);
         if ($tmpPath === null) return self::noop();
 
         $origSize    = (int) filesize($root);
+        $newSize     = (int) filesize($tmpPath);
         $newFilename = (string) preg_replace('/\.(jpe?g|png)$/i', '.webp', $file->filename());
+        $oldUuid     = $file->uuid()->id();
+        $parent      = $file->parent();
 
-        $newSize = (int) filesize($tmpPath);
-        $oldUuid = $file->uuid()->id();
-        $parent  = $file->parent();
-
-        // A sibling .webp from a previous failed convert would make changeName throw.
-        // Abort without creating another file — keep the original.
-        if ($parent->file($newFilename)) {
-            if (file_exists($tmpPath)) {
-                unlink($tmpPath);
+        // If a .webp already exists from a previous upload of the same file,
+        // delete it so changeName() can proceed without throwing a duplicate error.
+        $existingWebp = $parent->file($newFilename);
+        if ($existingWebp) {
+            try {
+                $kirby = App::instance();
+                $kirby->impersonate('kirby', fn() => $existingWebp->delete());
+            } catch (\Throwable $e) {
+                @unlink($tmpPath);
+                error_log('[MediaHub] convertToWebP: could not delete existing ' . $newFilename . ': ' . $e->getMessage());
+                return self::noop();
             }
-            error_log('[MediaHub] convertToWebP skipped: ' . $newFilename . ' already exists');
-            return self::noop();
         }
 
-        $newFile = null;
+        // Overwrite original bytes on disk directly, bypassing Kirby's replace()
+        if (!copy($tmpPath, $root)) {
+            @unlink($tmpPath);
+            error_log('[MediaHub] convertToWebP: copy failed for ' . basename($root));
+            return self::noop();
+        }
+        @unlink($tmpPath);
+        clearstatcache(true, $root);
 
+        $newFile = null;
         self::$converting = true;
         try {
-            $kirby = App::instance();
-
-            // Same File: swap bytes, then rename extension. Reload from Kirby
-            // after replace so Kirby 5 immutable storage does not block changeName.
-            $newFile = $kirby->impersonate('kirby', function () use ($file, $tmpPath, $kirby) {
-                $live = $file->parent()->file($file->filename()) ?? $file;
-                $replaced = $live->replace($tmpPath, true);
-
-                $parentId = $replaced->parent()->id();
-                $filename = $replaced->filename();
+            $kirby   = App::instance();
+            $newFile = $kirby->impersonate('kirby', function () use ($file, $kirby) {
+                $parentId = $file->parent()->id();
                 $parent   = $kirby->page($parentId);
-                $fresh    = $parent ? $parent->file($filename) : $replaced;
-
-                return $fresh->changeName($fresh->name(), false, 'webp');
+                $fresh    = $parent ? $parent->file($file->filename()) : $file;
+                return ($fresh ?? $file)->changeName(($fresh ?? $file)->name(), false, 'webp');
             });
         } catch (\Throwable $e) {
-            error_log('[MediaHub] convertToWebP failed: ' . $e->getMessage());
+            error_log('[MediaHub] convertToWebP changeName failed: ' . $e->getMessage());
             return self::noop();
         } finally {
             self::$converting = false;
-            if (file_exists($tmpPath)) {
-                unlink($tmpPath);
-            }
         }
 
         if (!$newFile) {
@@ -147,9 +150,8 @@ class MediaOptimizer
     }
 
     /**
-     * Encodes a JPEG/PNG at $source to a WebP temp file at the configured
-     * quality. Returns the temp path (caller deletes it) or null when GD is
-     * missing, the type is unsupported, the image is too large, or encoding fails.
+     * Encodes a JPEG/PNG at $source to a WebP temp file in the OS temp directory.
+     * Returns the temp path (caller must delete it) or null on failure.
      */
     public static function encodeWebp(string $source, string $ext, array $opt = []): ?string
     {
@@ -177,13 +179,16 @@ class MediaOptimizer
         if (!$image) return null;
 
         $quality = ($opt['quality'] ?? [])['webp'] ?? 82;
-        $tmpPath = sys_get_temp_dir() . '/' . uniqid('mh_', true) . '.webp';
+        // Write to Kirby's cache dir — same local filesystem as content (fast),
+        // definitely writable by PHP, and never scanned for media files.
+        $tmpDir  = App::instance()->root('cache');
+        $tmpPath = $tmpDir . DIRECTORY_SEPARATOR . uniqid('mh_webp_', true) . '.webp';
 
         $ok = imagewebp($image, $tmpPath, $quality);
-        imagedestroy($image);
+        unset($image); // imagedestroy() deprecated PHP 8.5; no-op since PHP 8.0
 
         if (!$ok || !file_exists($tmpPath)) {
-            if (file_exists($tmpPath)) unlink($tmpPath);
+            @unlink($tmpPath);
             return null;
         }
 
@@ -213,21 +218,18 @@ class MediaOptimizer
         if (!$image) return null;
 
         $origSize = (int) filesize($root);
-        $tmp      = $root . '.opt_tmp';
-        $ok       = imagewebp($image, $tmp, $quality);
-        imagedestroy($image);
 
-        if (!$ok || !file_exists($tmp)) {
-            if (file_exists($tmp)) {
-                unlink($tmp);
-            }
-            return null;
-        }
+        // Encode into memory to avoid temp files (Windows rename over locked files fails)
+        ob_start();
+        $ok = imagewebp($image, null, $quality);
+        $webpData = ob_get_clean();
+        unset($image); // imagedestroy() deprecated PHP 8.5; no-op since PHP 8.0
 
-        $newSize = (int) filesize($tmp);
+        if (!$ok || $webpData === false || $webpData === '') return null;
+
+        $newSize = strlen($webpData);
 
         if ($newSize >= $origSize) {
-            unlink($tmp);
             return [
                 'originalSize' => $origSize,
                 'newSize'      => $origSize,
@@ -236,9 +238,8 @@ class MediaOptimizer
             ];
         }
 
-        if (!rename($tmp, $root)) {
-            error_log('[MediaHub] compressInPlace: rename failed for ' . basename($root));
-            unlink($tmp);
+        if (file_put_contents($root, $webpData) === false) {
+            error_log('[MediaHub] compressInPlace: write failed for ' . basename($root));
             return null;
         }
 

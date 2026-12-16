@@ -69,7 +69,7 @@ return [
                 $thumb = null;
                 if ($file->type() === 'image') {
                     try {
-                        $thumb = $file->thumb(['width' => 200])->url();
+                        $thumb = $file->thumb(['width' => 400])->url();
                     } catch (\Throwable $e) {
                         $thumb = $file->url();
                     }
@@ -81,7 +81,7 @@ return [
                     'url'      => $file->url(),
                     'thumb'    => $thumb,
                     'type'     => $file->type(),
-                    'title'    => (string) $file->content()->get('title')->or($file->filename())->value(),
+                    'title'    => \Kirbycode\MediaHub\Api\Helpers::fileTitle($file),
                     'alt'      => (string) $file->content()->get('alt')->value(),
                     'focus'    => (string) $file->content()->get('focus')->value(),
                 ];
