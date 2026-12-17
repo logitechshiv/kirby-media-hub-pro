@@ -6,7 +6,7 @@ Works with **Kirby 5 and 6**. Free to use; **Pro costs €40 per website**, with
 
 ![Media Hub: library with folders, checks and tiles](screenshots/overview.png)
 
-**[Buy Pro – €40](https://www.kirbycode.com/kirby-media-hub)** · [Installation](#installation) · [Free vs. Pro](#free-vs-pro) · [For developers](#for-developers) · [Changelog](CHANGELOG.md)
+**Buy Pro – €40:** [shiv.sheladiya@gmail.com](mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence) · [Installation](#installation) · [Free vs. Pro](#free-vs-pro) · [For developers](#for-developers) · [Changelog](CHANGELOG.md)
 
 ---
 
@@ -64,7 +64,7 @@ The Free edition is a complete media library, and you may use it on any number o
 
 - One licence covers one production domain. Staging and local copies of the same site are included.
 - After the year, the plugin keeps working with the version you have. You need to renew only for newer versions.
-- **[Buy a licence at kirbycode.com](https://www.kirbycode.com/kirby-media-hub)**
+- **To buy a licence, write to [shiv.sheladiya@gmail.com](mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence).** You get the key by email.
 
 The full terms are in [LICENSE](LICENSE).
 
@@ -99,7 +99,7 @@ Open the Panel. **Media Hub** appears in the menu, and the plugin creates `conte
 
 ### Activating Pro
 
-1. [Buy a licence](https://www.kirbycode.com/kirby-media-hub).
+1. Buy a licence by writing to [shiv.sheladiya@gmail.com](mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence).
 2. Add the key to `site/config/config.php`:
 
    ```php
@@ -426,7 +426,7 @@ All changes are listed in the [changelog](CHANGELOG.md).
 
 ## Support
 
-Questions, bugs and ideas: [open an issue](https://github.com/logitechshiv/kirby-media-hub-pro/issues), or write via [kirbycode.com](https://www.kirbycode.com/kirby-media-hub).
+Questions, bugs and ideas: [open an issue](https://github.com/logitechshiv/kirby-media-hub-pro/issues), or write to [shiv.sheladiya@gmail.com](mailto:shiv.sheladiya@gmail.com).
 
 ## Licence
 

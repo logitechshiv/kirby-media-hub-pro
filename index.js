@@ -3110,7 +3110,7 @@ window.panel.plugin('kirbycode/media-hub', {
                 <strong>{{ mt('pro.unlock') }}</strong>
                 <span>{{ mt('pro.unlock.list') }}</span>
               </div>
-              <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank" class="k-media-hub-btn k-media-hub-btn--primary k-media-hub-btn--sm">
+              <a href="mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence" class="k-media-hub-btn k-media-hub-btn--primary k-media-hub-btn--sm">
                 €40 →
               </a>
             </div>
@@ -4242,8 +4242,7 @@ window.panel.plugin('kirbycode/media-hub', {
                 </button>
                 <a
                   v-if="!current.isPro"
-                  href="https://www.kirbycode.com/kirby-media-hub"
-                  target="_blank"
+                  href="mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence"
                   class="k-media-hub-btn"
                 >
                   {{ mt('pro.get') }} →
@@ -4255,7 +4254,7 @@ window.panel.plugin('kirbycode/media-hub', {
             <div v-if="!current.hasKey" class="k-media-hub-license-instructions">
               <h3>{{ mt('license.how') }}</h3>
               <ol>
-                <li>{{ mt('license.how.buy') }} <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank">kirbycode.com/kirby-media-hub</a></li>
+                <li>{{ mt('license.how.buy') }} <a href="mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence">shiv.sheladiya@gmail.com</a></li>
                 <li>{{ mt('license.how.config') }} <code>site/config/config.php</code></li>
               </ol>
               <pre class="k-media-hub-license-code">'kirbycode.media-hub.license' => 'MHPRO-XXXX-XXXX-XXXX-XXXX',</pre>
@@ -4294,7 +4293,7 @@ window.panel.plugin('kirbycode/media-hub', {
             <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
           </svg>
           <span>{{ feature }}</span>
-          <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank">Pro →</a>
+          <a href="mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence">Pro →</a>
         </div>
         <div v-else class="k-media-hub-upgrade-notice">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -4302,7 +4301,7 @@ window.panel.plugin('kirbycode/media-hub', {
             <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
           </svg>
           <strong>{{ feature }}</strong> {{ mt('pro.only') }}
-          <a href="https://www.kirbycode.com/kirby-media-hub" target="_blank">Media Hub Pro →</a>
+          <a href="mailto:shiv.sheladiya@gmail.com?subject=Media%20Hub%20Pro%20licence">Media Hub Pro →</a>
         </div>
       `,
     },
